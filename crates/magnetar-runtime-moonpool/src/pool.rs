@@ -79,6 +79,9 @@ pub(crate) struct ConnectionFactory<P: Providers> {
     /// with the bootstrap connection: every pool entry draws on this one
     /// controller. Mirrors the tokio factory's field of the same name.
     pub(crate) memory_limit: Arc<magnetar_proto::MemoryLimitController>,
+    /// The client-wide producer / consumer id source (issue #935, ADR-0157), shared with the
+    /// bootstrap connection. Mirrors the tokio factory's field of the same name.
+    pub(crate) handle_ids: Arc<magnetar_proto::HandleIdAllocator>,
     /// Moonpool providers — the pool re-uses them to spawn the per-entry
     /// supervised driver. `Providers` is `Clone` so a fresh snapshot per
     /// entry is cheap.
@@ -709,6 +712,10 @@ async fn build_entry_async<P: Providers>(
         .set_operation_retry_config(factory.operation_retry.lock().clone());
     let limit = *factory.established_reattach_limit.lock();
     shared.inner.lock().set_established_reattach_limit(limit);
+    shared
+        .inner
+        .lock()
+        .set_handle_id_allocator(factory.handle_ids.clone());
     // `None` — the spawned task wraps this whole build in the single
     // provider-owned operation timeout, so handshake reads remain bounded
     // without arming a second timer inside `handshake_plain`.
@@ -794,6 +801,7 @@ mod tests {
             },
             operation_retry: Arc::new(Mutex::new(magnetar_proto::OperationRetryConfig::default())),
             established_reattach_limit: Arc::new(Mutex::new(None)),
+            handle_ids: Arc::new(magnetar_proto::HandleIdAllocator::new()),
             memory_limit: magnetar_proto::MemoryLimitController::from_config(
                 &ConnectionConfig::default(),
             ),

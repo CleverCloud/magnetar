@@ -82,6 +82,10 @@ pub(crate) struct ConnectionFactory {
     /// Like `operation_retry` it rides the factory rather than a new
     /// `ConnectionConfig` field.
     pub(crate) memory_limit: Arc<magnetar_proto::MemoryLimitController>,
+    /// The client-wide producer / consumer id source (issue #935, ADR-0157), the one the
+    /// bootstrap connection numbers its handles from: every pool entry draws on it too, so
+    /// an id is unique across the whole client and a handle can move between connections.
+    pub(crate) handle_ids: Arc<magnetar_proto::HandleIdAllocator>,
     /// Optional in-band auth provider for `CommandAuthChallenge`. Each pool
     /// entry shares the same provider, so a refreshed token propagates
     /// naturally across every pinned broker connection.
@@ -397,6 +401,10 @@ impl ProxyConnectionPool {
             .set_operation_retry_config(self.factory.operation_retry.lock().clone());
         let limit = *self.factory.established_reattach_limit.lock();
         shared.inner.lock().set_established_reattach_limit(limit);
+        shared
+            .inner
+            .lock()
+            .set_handle_id_allocator(self.factory.handle_ids.clone());
 
         // Kick off the CONNECT frame before the driver starts reading, so the
         // driver's first poll has something to flush.
@@ -563,6 +571,7 @@ mod tests {
             },
             operation_retry: Arc::new(Mutex::new(magnetar_proto::OperationRetryConfig::default())),
             established_reattach_limit: Arc::new(Mutex::new(None)),
+            handle_ids: Arc::new(magnetar_proto::HandleIdAllocator::new()),
             memory_limit: magnetar_proto::MemoryLimitController::from_config(
                 &ConnectionConfig::default(),
             ),

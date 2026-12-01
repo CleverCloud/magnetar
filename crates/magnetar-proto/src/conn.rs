@@ -333,6 +333,11 @@ pub struct Connection {
     next_producer_id: u64,
     /// Next consumer id.
     next_consumer_id: u64,
+    /// Client-wide producer / consumer id source (issue #935, ADR-0157), installed by the
+    /// engines through [`Self::set_handle_id_allocator`]. `None` numbers handles from
+    /// [`Self::next_producer_id`] / [`Self::next_consumer_id`] alone; with an allocator those
+    /// two counters only track one past the highest id this connection has used.
+    handle_ids: Option<std::sync::Arc<crate::handle_ids::HandleIdAllocator>>,
     /// Next watcher id.
     next_watcher_id: u64,
     /// Time the keepalive watchdog last observed **forward progress** — a
@@ -369,6 +374,15 @@ pub struct Connection {
     /// the outcome arrives. Mirrors Java's `ClientCnx#getEpoch` semantics for
     /// session-bound operations.
     session_epoch: u64,
+    /// Set by [`Self::reset`] and cleared by [`Self::rebuild_producers`]: the producers of the
+    /// previous session still owe their re-attach to the supervisor's rebuild. The handshake
+    /// reaches `Connected` inside `handle_bytes` and the supervisor runs the rebuild in a later
+    /// lock section, so [`Self::adopt_producer`] reads this, not [`Self::is_connected`] alone,
+    /// to leave an adopted producer to that rebuild instead of opening it twice (issue #935).
+    producer_rebuild_owed: bool,
+    /// Consumer twin of `producer_rebuild_owed`, cleared by [`Self::rebuild_consumers`] and read
+    /// by [`Self::adopt_consumer`].
+    consumer_rebuild_owed: bool,
     /// Wall-clock provider — the sans-io state machine never calls
     /// [`SystemTime::now`] directly. Mandatory constructor parameter of
     /// [`Self::new`]: the tokio engine wraps `SystemTime::now`,
@@ -432,6 +446,51 @@ impl core::fmt::Debug for Connection {
             .field("events_queue", &self.events.len())
             .field("outbound_bytes", &self.outbound.len())
             .finish_non_exhaustive()
+    }
+}
+
+/// An established producer in transit between two connections of one client (issue #935,
+/// ADR-0157): what [`Connection::take_producer_for_rehome`] removed from the old owner's
+/// connection, for [`Connection::adopt_producer`] on the new owner's or
+/// [`Connection::restore_producer`] back on the old one. Opaque on purpose: nothing in it may
+/// be dropped, or the sends it carries would never resolve.
+#[non_exhaustive]
+#[derive(Debug)]
+pub struct ProducerTransfer {
+    handle: ProducerHandle,
+    failed_request_id: RequestId,
+    slot: std::sync::Arc<crate::producer::ProducerSlot>,
+    request: Box<CreateProducerRequest>,
+    snapshots: Option<Vec<OpSend>>,
+    outcomes: Vec<(PendingOpKey, OpOutcome)>,
+    wakers: Vec<(PendingOpKey, Waker)>,
+}
+
+impl ProducerTransfer {
+    /// The producer in transit. Its id is client-wide, so it is the same on both
+    /// connections.
+    #[must_use]
+    pub fn handle(&self) -> ProducerHandle {
+        self.handle
+    }
+}
+
+/// Consumer twin of [`ProducerTransfer`], produced by [`Connection::take_consumer_for_rehome`]
+/// (issue #935, ADR-0157).
+#[non_exhaustive]
+#[derive(Debug)]
+pub struct ConsumerTransfer {
+    handle: ConsumerHandle,
+    slot: std::sync::Arc<crate::consumer::ConsumerSlot>,
+    request: Box<SubscribeRequest>,
+}
+
+impl ConsumerTransfer {
+    /// The consumer in transit. Its id is client-wide, so it is the same on both
+    /// connections.
+    #[must_use]
+    pub fn handle(&self) -> ConsumerHandle {
+        self.handle
     }
 }
 
@@ -519,6 +578,12 @@ const CONSUMER_SEEK_TIMEOUT_CODE: i32 = -1;
 /// Error message paired with [`CONSUMER_SEEK_TIMEOUT_CODE`]. Callers match on this exact
 /// string, distinct from the ack, send and producer-open sentinels that share the `-1` code.
 const CONSUMER_SEEK_TIMEOUT_MESSAGE: &str = "seek timeout";
+
+/// Message of the `ServiceNotReady` outcome an awaited seek, last-message-id or unsubscribe
+/// request receives when its consumer moves to another broker (issue #935, ADR-0157). The
+/// request was issued on the old owner's connection, which can no longer answer it for this
+/// consumer; retrying reaches the new owner.
+const CONSUMER_REHOMED_MESSAGE: &str = "consumer re-homed to another broker; retry";
 
 /// Error surfaced when a batched publish cannot be replayed after a connection reset.
 const BATCH_RESET_ERROR_CODE: i32 = -1;
@@ -773,12 +838,15 @@ impl Connection {
             next_request_id: 0,
             next_producer_id: 0,
             next_consumer_id: 0,
+            handle_ids: None,
             next_watcher_id: 0,
             last_activity: None,
             keepalive_ping_outstanding: false,
             last_connected_at: None,
             last_disconnected_at: None,
             session_epoch: 0,
+            producer_rebuild_owed: false,
+            consumer_rebuild_owed: false,
             wall_clock,
             anti_thrash: crate::anti_thrash::AntiThrashState::disabled(),
             #[cfg(feature = "scalable-topics")]
@@ -990,6 +1058,46 @@ impl Connection {
     /// way.
     pub fn set_established_reattach_limit(&mut self, limit: Option<u32>) {
         self.established_reattach_limit = limit;
+    }
+
+    /// Number this connection's producers and consumers from a client-wide `allocator`
+    /// (issue #935, ADR-0157).
+    ///
+    /// The engines install one allocator per client on the bootstrap connection and on every
+    /// pooled connection, so a producer or consumer id is unique across the whole client
+    /// (Java `PulsarClientImpl#newProducerId` / `newConsumerId`) and an established handle can
+    /// move to another connection under its own id. Without one, the connection keeps its own
+    /// per-connection counters, so direct proto users are unchanged.
+    ///
+    /// The allocator's counters are first raised past every id this connection already handed
+    /// out, so installing it late cannot produce a duplicate here.
+    pub fn set_handle_id_allocator(
+        &mut self,
+        allocator: std::sync::Arc<crate::handle_ids::HandleIdAllocator>,
+    ) {
+        allocator.raise_floors(self.next_producer_id, self.next_consumer_id);
+        self.handle_ids = Some(allocator);
+    }
+
+    /// Allocate the next producer id: from the client-wide allocator when one is installed,
+    /// otherwise from this connection's own counter.
+    fn alloc_producer_handle(&mut self) -> ProducerHandle {
+        let id = match &self.handle_ids {
+            Some(ids) => ids.next_producer_id(),
+            None => self.next_producer_id,
+        };
+        self.next_producer_id = self.next_producer_id.max(id.wrapping_add(1));
+        ProducerHandle(id)
+    }
+
+    /// Consumer twin of [`Self::alloc_producer_handle`].
+    fn alloc_consumer_handle(&mut self) -> ConsumerHandle {
+        let id = match &self.handle_ids {
+            Some(ids) => ids.next_consumer_id(),
+            None => self.next_consumer_id,
+        };
+        self.next_consumer_id = self.next_consumer_id.max(id.wrapping_add(1));
+        ConsumerHandle(id)
     }
 
     /// Total deadline applied by runtime engines to one logical setup operation.
@@ -1204,6 +1312,8 @@ impl Connection {
     ///    [`Self::begin_handshake`] can fire again on the new socket.
     pub fn reset(&mut self) {
         self.session_epoch = self.session_epoch.wrapping_add(1);
+        self.producer_rebuild_owed = true;
+        self.consumer_rebuild_owed = true;
 
         // (2) Fail every pending request and wake its waiter. Forgotten
         // producer closes have no waiter; consumer terminal operations publish
@@ -2566,6 +2676,7 @@ impl Connection {
                 .all(|h| self.producers.contains_key(h)),
             "rebuild_producers entered with snapshot keys not in producers map"
         );
+        self.producer_rebuild_owed = false;
         // Snapshot the (handle, request) pairs we want to replay so the borrow of
         // `producer_create_requests` doesn't conflict with `emit_command_producer`'s mutable
         // borrow of `self`.
@@ -2645,6 +2756,7 @@ impl Connection {
     /// consumers too. Those registrations have no subscribe to wait for, so their request ids are
     /// not in the returned list, which holds one id per re-subscribed consumer.
     pub fn rebuild_consumers(&mut self) -> Vec<RequestId> {
+        self.consumer_rebuild_owed = false;
         let pending: Vec<(ConsumerHandle, SubscribeRequest, Option<MessageId>)> = self
             .consumer_subscribe_requests
             .iter()
@@ -6470,11 +6582,7 @@ impl Connection {
                 );
                 (handle, epoch)
             }
-            None => {
-                let handle = ProducerHandle(self.next_producer_id);
-                self.next_producer_id = self.next_producer_id.wrapping_add(1);
-                (handle, 0)
-            }
+            None => (self.alloc_producer_handle(), 0),
         };
         let max_size = self
             .broker_max_message_size
@@ -6583,8 +6691,7 @@ impl Connection {
     /// [`ConnectionEvent::SubscribeAcked`] on success and should then call
     /// [`Self::initial_flow`] to feed the broker an initial flow.
     pub fn subscribe(&mut self, req: SubscribeRequest) -> ConsumerHandle {
-        let handle = ConsumerHandle(self.next_consumer_id);
-        self.next_consumer_id = self.next_consumer_id.wrapping_add(1);
+        let handle = self.alloc_consumer_handle();
         // Issue #301: build with the request's receiver-queue policy. `None`
         // resolves to the default `Fixed(receiver_queue_size)`, so the raw
         // `receiver_queue_size` path is unchanged.
@@ -10295,6 +10402,302 @@ impl Connection {
                 result: Err(message),
             });
         }
+    }
+
+    /// Detach an established producer from this connection so it can be re-attached on the
+    /// connection of its topic's new owner (issue #935, ADR-0157).
+    ///
+    /// Eligible only while `failed_request_id` is still the producer's current open generation
+    /// (the [`Self::retry_producer_open_if_current`] predicate) and the producer has attached
+    /// before, is not closed and is not terminal. Anything else — a superseded leg, a user
+    /// close, a terminal failure, an unknown or provisional handle — returns `None` and
+    /// changes nothing.
+    ///
+    /// On success the drain gate is shut, the open generation is cleared, and the slot, its
+    /// create request, its reset-time publish snapshots and every send outcome and slab waker
+    /// keyed by this handle leave this connection inside the returned transfer. A driver retry
+    /// still queued for the handle is discarded, since it names this connection's dead
+    /// registration. No close is staged, because this broker holds no live registration for
+    /// the handle.
+    ///
+    /// Hand the transfer to [`Self::adopt_producer`] on the destination connection, or back to
+    /// [`Self::restore_producer`] here if the adoption is refused.
+    pub fn take_producer_for_rehome(
+        &mut self,
+        handle: ProducerHandle,
+        failed_request_id: RequestId,
+    ) -> Option<ProducerTransfer> {
+        let eligible = self.producer_open_retry_is_current(handle, failed_request_id)
+            && self.producers.get(&handle).is_some_and(|slot| {
+                let producer = slot.state.lock();
+                producer.has_ever_attached && producer.terminal_detail.is_none()
+            });
+        if !eligible {
+            return None;
+        }
+        let slot = self.producers.remove(&handle)?;
+        {
+            let mut producer = slot.state.lock();
+            slot.set_broker_ready(&mut producer, false, false);
+            producer.open_request_id = None;
+        }
+        let request = Box::new(self.producer_create_requests.remove(&handle)?);
+        let snapshots = self.in_flight_publish_snapshots.remove(&handle);
+        let is_ours = |key: &PendingOpKey| matches!(key, PendingOpKey::Send(h, _) if *h == handle);
+        let outcomes = self.outcomes.extract_if(|key, _| is_ours(key)).collect();
+        let wakers = self.wakers.extract_if(|key, _| is_ours(key)).collect();
+        self.driver_retries.retain(
+            |retry| !matches!(retry, crate::DriverRetry::Producer { handle: h, .. } if *h == handle),
+        );
+        Some(ProducerTransfer {
+            handle,
+            failed_request_id,
+            slot,
+            request,
+            snapshots,
+            outcomes,
+            wakers,
+        })
+    }
+
+    /// Whether a handle adopted now is certain to be opened on this connection (issue #935):
+    /// it is handshaked, or a supervisor rebuild is owed after a [`Self::reset`], or it was
+    /// connected before and the reset that precedes its redial is still to come. A connection
+    /// whose driver has exited or that the user closed never opens it, and neither does one
+    /// still on its first handshake, because the supervisor rebuilds only after a reset.
+    fn can_open_adopted(&self, rebuild_owed: bool) -> bool {
+        self.terminal_admission_reason.is_none()
+            && !self.is_user_closed()
+            && (self.is_connected() || rebuild_owed || self.last_connected_at.is_some())
+    }
+
+    /// Attach a producer taken from another connection by [`Self::take_producer_for_rehome`]
+    /// (issue #935, ADR-0157).
+    ///
+    /// Refused — the transfer comes back untouched in `Err` — when this connection already
+    /// holds the same producer id, its driver has exited for good, the user closed it, or it
+    /// is still on its first handshake (no rebuild would ever open the producer there; see
+    /// `can_open_adopted`). Otherwise the slot,
+    /// request, snapshots and send outcomes are installed. On a handshaked connection the
+    /// re-attach `CommandProducer` is emitted at once through the same emitter as the
+    /// ADR-0106 in-place re-attach (same id and name, `epoch + 1`) and its ADR-0125 deadline is
+    /// measured from `now`. On a connection that is still reconnecting, or whose handshake has
+    /// completed but whose supervisor has not yet run [`Self::rebuild_producers`] for it,
+    /// nothing is emitted and that rebuild re-attaches it, so the producer is opened once.
+    ///
+    /// Returns the emitted open request id, if any, and the send wakers the transfer carried.
+    /// Wake them once no connection lock is held, so their futures re-poll against this
+    /// connection.
+    pub fn adopt_producer(
+        &mut self,
+        transfer: ProducerTransfer,
+        now: Instant,
+    ) -> Result<(Option<RequestId>, Vec<Waker>), ProducerTransfer> {
+        if self.producers.contains_key(&transfer.handle)
+            || !self.can_open_adopted(self.producer_rebuild_owed)
+        {
+            return Err(transfer);
+        }
+        let ProducerTransfer {
+            handle,
+            slot,
+            request,
+            snapshots,
+            outcomes,
+            wakers,
+            ..
+        } = transfer;
+        self.producers.insert(handle, slot);
+        self.producer_create_requests.insert(handle, *request);
+        if let Some(snapshots) = snapshots {
+            self.in_flight_publish_snapshots.insert(handle, snapshots);
+        }
+        self.outcomes.extend(outcomes);
+        let request_id = if self.is_connected() && !self.producer_rebuild_owed {
+            self.retry_producer_open_inner(handle)
+        } else {
+            None
+        };
+        // The open was just put on the wire: measure its ADR-0125 deadline from the move, not
+        // from this connection's last decoded frame, which may be arbitrarily old.
+        if let Some(PendingRequestKind::ProducerOpen { enqueued_at, .. }) =
+            request_id.and_then(|rid| self.pending_requests.get_mut(&rid))
+        {
+            *enqueued_at = Some(now);
+        }
+        Ok((
+            request_id,
+            wakers.into_iter().map(|(_, waker)| waker).collect(),
+        ))
+    }
+
+    /// Put a producer [`Self::take_producer_for_rehome`] removed back on this connection,
+    /// exactly as it was, after the destination refused it (issue #935, ADR-0157).
+    ///
+    /// The open generation the take cleared is restored, so the caller's
+    /// [`Self::retry_producer_open_if_current`] with the same failed request id re-attaches it
+    /// in place.
+    pub fn restore_producer(&mut self, transfer: ProducerTransfer) {
+        let ProducerTransfer {
+            handle,
+            failed_request_id,
+            slot,
+            request,
+            snapshots,
+            outcomes,
+            wakers,
+        } = transfer;
+        slot.state.lock().open_request_id = Some(failed_request_id);
+        self.producers.insert(handle, slot);
+        self.producer_create_requests.insert(handle, *request);
+        if let Some(snapshots) = snapshots {
+            self.in_flight_publish_snapshots.insert(handle, snapshots);
+        }
+        self.outcomes.extend(outcomes);
+        self.wakers.extend(wakers);
+    }
+
+    /// Consumer twin of [`Self::take_producer_for_rehome`] (issue #935, ADR-0157).
+    ///
+    /// Eligible only while `failed_request_id` is still the consumer's current subscribe
+    /// generation (the [`Self::retry_consumer_subscribe_if_current`] predicate) and the
+    /// consumer has attached before. The slot carries the receive queue, the receive wakers,
+    /// the acknowledgement, negative-acknowledgement and batch trackers and the chunk state
+    /// with it.
+    ///
+    /// Requests this connection issued for the consumer cannot be answered for it any more,
+    /// so they are settled here before the slot leaves:
+    /// - every in-flight acknowledgement fails at once (issue #346);
+    /// - an awaited seek or last-message-id request fails with `ServiceNotReady` ("consumer
+    ///   re-homed to another broker; retry"), and a forgotten seek's request is dropped;
+    /// - a seek in flight is rolled back as a rejected seek would be, without delivering what it
+    ///   held: the new owner redelivers everything unacknowledged after the re-subscribe.
+    ///
+    /// No unsubscribe or close can be in flight for an eligible consumer, because either takes
+    /// it out of the open state the predicate requires. A driver retry still queued for the
+    /// handle is discarded. Queued events stay where they are: the state they report (active
+    /// state, end of topic, stall) lives in the slot that moves, and both engines drain them as
+    /// diagnostics.
+    pub fn take_consumer_for_rehome(
+        &mut self,
+        handle: ConsumerHandle,
+        failed_request_id: RequestId,
+    ) -> Option<ConsumerTransfer> {
+        let eligible = self.consumer_subscribe_retry_is_current(handle, failed_request_id)
+            && self
+                .consumers
+                .get(&handle)
+                .is_some_and(|slot| slot.state.lock().has_ever_attached);
+        if !eligible {
+            return None;
+        }
+        self.fail_acks_orphaned_by_consumer_reattach(handle);
+        let requests: Vec<(RequestId, bool)> = self
+            .pending_requests
+            .iter()
+            .filter_map(|(rid, kind)| match kind {
+                PendingRequestKind::ConsumerSeek { handle: h, .. }
+                | PendingRequestKind::ConsumerGetLastMessageId { handle: h }
+                    if *h == handle =>
+                {
+                    Some((*rid, true))
+                }
+                PendingRequestKind::ConsumerSeekForgotten { handle: h, .. } if *h == handle => {
+                    Some((*rid, false))
+                }
+                _ => None,
+            })
+            .collect();
+        for (rid, awaited) in requests {
+            self.pending_requests.remove(&rid);
+            if awaited {
+                self.outcomes.insert(
+                    PendingOpKey::Request(rid),
+                    OpOutcome::Error {
+                        request_id: rid,
+                        code: pb::ServerError::ServiceNotReady as i32,
+                        message: CONSUMER_REHOMED_MESSAGE.to_owned(),
+                    },
+                );
+                self.wake_for_request(rid);
+            }
+        }
+        let slot = self.consumers.remove(&handle)?;
+        let restored = {
+            let mut consumer = slot.state.lock();
+            consumer.seek_reattach_owed = None;
+            match consumer
+                .pending_seek
+                .map(|seek| consumer.seek_rejected(seek))
+            {
+                Some(crate::consumer::SeekRejection::RolledBack { wakers, .. }) => wakers,
+                _ => Vec::new(),
+            }
+        };
+        // The slot lock is released: user wakers run outside it.
+        for waker in restored {
+            waker.wake();
+        }
+        let request = Box::new(self.consumer_subscribe_requests.remove(&handle)?);
+        self.driver_retries.retain(
+            |retry| !matches!(retry, crate::DriverRetry::Consumer { handle: h, .. } if *h == handle),
+        );
+        Some(ConsumerTransfer {
+            handle,
+            slot,
+            request,
+        })
+    }
+
+    /// Consumer twin of [`Self::adopt_producer`] (issue #935, ADR-0157), refused on the same
+    /// grounds.
+    ///
+    /// On a handshaked connection the re-attach `CommandSubscribe` is emitted at once through
+    /// the in-place re-subscribe emitter: the start position is refreshed from what the
+    /// consumer already received and the initial `CommandFlow` is deferred to the broker's
+    /// `Success`. On a connection that is still reconnecting, or whose handshake has completed
+    /// but whose supervisor has not yet run [`Self::rebuild_consumers`] for it, nothing is
+    /// emitted and that rebuild re-subscribes it, so the consumer is subscribed once.
+    ///
+    /// Returns the emitted subscribe request id, if any, and the consumer's parked receive
+    /// wakers. Wake them once no connection lock is held, so their futures re-poll against
+    /// this connection.
+    pub fn adopt_consumer(
+        &mut self,
+        transfer: ConsumerTransfer,
+    ) -> Result<(Option<RequestId>, Vec<Waker>), ConsumerTransfer> {
+        if self.consumers.contains_key(&transfer.handle)
+            || !self.can_open_adopted(self.consumer_rebuild_owed)
+        {
+            return Err(transfer);
+        }
+        let ConsumerTransfer {
+            handle,
+            slot,
+            request,
+        } = transfer;
+        let wakers = slot.state.lock().receive_wakers.drain().collect();
+        self.consumers.insert(handle, slot);
+        self.consumer_subscribe_requests.insert(handle, *request);
+        let request_id = if self.is_connected() && !self.consumer_rebuild_owed {
+            self.retry_consumer_subscribe_inner(handle)
+        } else {
+            None
+        };
+        Ok((request_id, wakers))
+    }
+
+    /// Put a consumer [`Self::take_consumer_for_rehome`] removed back on this connection after
+    /// the destination refused it (issue #935, ADR-0157). The requests and acknowledgements
+    /// the take settled stay settled.
+    pub fn restore_consumer(&mut self, transfer: ConsumerTransfer) {
+        let ConsumerTransfer {
+            handle,
+            slot,
+            request,
+        } = transfer;
+        self.consumers.insert(handle, slot);
+        self.consumer_subscribe_requests.insert(handle, *request);
     }
 
     /// Recovery for a consumer whose broker-side dispatch has wedged (issue #414):
@@ -14067,6 +14470,611 @@ mod conn_state_tests {
             ],
             "attempts 1, 2, 4 escalate, and 4 is also a code change"
         );
+    }
+
+    // ============================================================================
+    // Issue #935 (ADR-0157) — client-wide handle ids and the re-home transfer primitives.
+    // ============================================================================
+
+    /// A fresh connection, optionally numbering its handles from `ids`.
+    fn rehome_connection(ids: Option<&std::sync::Arc<crate::HandleIdAllocator>>) -> Connection {
+        let mut conn = Connection::new(
+            ConnectionConfig::default(),
+            std::sync::Arc::new(std::time::SystemTime::now),
+        );
+        if let Some(ids) = ids {
+            conn.set_handle_id_allocator(ids.clone());
+        }
+        conn
+    }
+
+    fn rehome_handshake(conn: &mut Connection) {
+        if conn.is_connected() {
+            return;
+        }
+        conn.begin_handshake().expect("handshake");
+        conn.handle_bytes(Instant::now(), &handshake_response_bytes())
+            .expect("handle handshake");
+        let _ = drain_outbound_commands(conn);
+        while conn.poll_event().is_some() {}
+    }
+
+    /// Handshake `conn` and attach a named producer on it.
+    fn rehome_producer(conn: &mut Connection) -> ProducerHandle {
+        rehome_handshake(conn);
+        let rid = conn.peek_next_request_id_for_test();
+        let handle = conn.create_producer(CreateProducerRequest {
+            topic: "persistent://public/default/rehome-935".to_owned(),
+            producer_name: Some("rehome-935".to_owned()),
+            ..Default::default()
+        });
+        let _ = drain_outbound_commands(conn);
+        ack_producer_success(conn, rid);
+        handle
+    }
+
+    /// Handshake `conn` and attach a consumer on it.
+    fn rehome_consumer(conn: &mut Connection) -> ConsumerHandle {
+        rehome_handshake(conn);
+        let rid = conn.peek_next_request_id_for_test();
+        let handle = conn.subscribe(SubscribeRequest {
+            topic: "persistent://public/default/rehome-935".to_owned(),
+            subscription: "rehome-935".to_owned(),
+            sub_type: pb::command_subscribe::SubType::Failover,
+            ..Default::default()
+        });
+        feed_subscribe_success(conn, rid);
+        // What the runtime's subscribe future does on the ack: take the completion, grant.
+        assert!(conn.consume_initial_consumer_subscribe_completion(handle));
+        let _ = conn.initial_flow(handle, Instant::now());
+        let _ = drain_outbound_commands(conn);
+        while conn.poll_event().is_some() {}
+        handle
+    }
+
+    /// Detach `handle` with a broker close and reject the in-place re-attach with
+    /// `ServiceNotReady`: returns the failed request id the driver's retry leg would carry.
+    fn rehome_failed_producer(conn: &mut Connection, handle: ProducerHandle) -> RequestId {
+        let rid = detach_established_producer(conn, handle);
+        feed_reattach_error(conn, rid, pb::ServerError::ServiceNotReady);
+        assert!(
+            conn.poll_driver_retry().is_some(),
+            "the rejection arms a leg"
+        );
+        rid
+    }
+
+    fn rehome_failed_consumer(conn: &mut Connection, handle: ConsumerHandle) -> RequestId {
+        let rid = detach_established_consumer(conn, handle);
+        feed_reattach_error(conn, rid, pb::ServerError::ServiceNotReady);
+        assert!(
+            conn.poll_driver_retry().is_some(),
+            "the rejection arms a leg"
+        );
+        rid
+    }
+
+    fn sent_sequence_ids(commands: &[pb::BaseCommand]) -> Vec<u64> {
+        commands
+            .iter()
+            .filter_map(|cmd| cmd.send.as_ref().map(|send| send.sequence_id))
+            .collect()
+    }
+
+    /// Issue #935: one allocator numbers producers and consumers across every connection
+    /// that shares it, and installing it late never re-issues an id the connection used.
+    #[test]
+    fn handle_id_allocator_yields_unique_ids_across_connections() {
+        let ids = std::sync::Arc::new(crate::HandleIdAllocator::new());
+        let mut a = rehome_connection(Some(&ids));
+        let mut b = rehome_connection(Some(&ids));
+        let producers = [
+            rehome_producer(&mut a),
+            b.create_producer(CreateProducerRequest::default()),
+            a.create_producer(CreateProducerRequest::default()),
+        ];
+        assert_eq!(
+            producers.map(|handle| handle.0),
+            [0, 1, 2],
+            "producer ids are client-wide"
+        );
+        let consumers = [
+            b.subscribe(SubscribeRequest::default()),
+            a.subscribe(SubscribeRequest::default()),
+        ];
+        assert_eq!(consumers.map(|handle| handle.0), [0, 1]);
+
+        // Without an allocator a connection keeps its own counters.
+        let mut alone = rehome_connection(None);
+        assert_eq!(alone.create_producer(CreateProducerRequest::default()).0, 0);
+        assert_eq!(alone.create_producer(CreateProducerRequest::default()).0, 1);
+        assert_eq!(alone.subscribe(SubscribeRequest::default()).0, 0);
+        // Installing a fresh allocator late raises it past the ids already used here.
+        let late = std::sync::Arc::new(crate::HandleIdAllocator::new());
+        alone.set_handle_id_allocator(late.clone());
+        assert_eq!(alone.create_producer(CreateProducerRequest::default()).0, 2);
+        assert_eq!(alone.subscribe(SubscribeRequest::default()).0, 1);
+        assert_eq!(late.next_producer_id(), 3);
+    }
+
+    /// Issue #935: a take on the old owner and an adopt on the new one move the whole
+    /// producer — slot, request, reset-time snapshots, untaken receipts and slab wakers —
+    /// under its own id. The new owner re-attaches it with the same id and name and
+    /// `epoch + 1`, then replays the pending sends with their original sequence ids; the old
+    /// owner is left with nothing for it and stages no close.
+    #[test]
+    fn take_and_adopt_producer_moves_slot_request_outcomes_and_snapshots() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        let ids = Arc::new(crate::HandleIdAllocator::new());
+        let mut a = rehome_connection(Some(&ids));
+        let mut b = rehome_connection(Some(&ids));
+        let handle = rehome_producer(&mut a);
+        rehome_handshake(&mut b);
+
+        // seq 0: receipted, outcome left untaken.
+        let receipted = a
+            .send(handle, reattach_outgoing(b"receipted"), 0, Instant::now())
+            .expect("send");
+        // seq 1: written, then snapshotted by a reconnect.
+        let snapshotted = a
+            .send(handle, reattach_outgoing(b"snapshotted"), 0, Instant::now())
+            .expect("send");
+        let _ = drain_outbound_commands(&mut a);
+        a.handle_bytes(Instant::now(), &send_receipt_bytes(handle, receipted))
+            .expect("receipt");
+        a.mark_disconnected();
+        a.reset();
+        rehome_handshake(&mut a);
+        let rebuilt = RequestId(a.peek_next_request_id_for_test());
+        a.rebuild_producers();
+        let _ = drain_outbound_commands(&mut a);
+        // The rejection arms a driver retry the take discards along with the handle.
+        feed_reattach_error(&mut a, rebuilt, pb::ServerError::ServiceNotReady);
+        // The snapshotted send's future parks on the slab (its op is in the snapshot).
+        let counter = Arc::new(ReattachCountingWake(std::sync::atomic::AtomicUsize::new(0)));
+        a.register_waker(
+            PendingOpKey::Send(handle, snapshotted),
+            Arc::clone(&counter).into(),
+        );
+        // seq 2: queued while detached.
+        let staged = a
+            .send(handle, reattach_outgoing(b"staged"), 0, Instant::now())
+            .expect("send queues while re-attaching");
+        let epoch = a.producer(handle).expect("slot").state.lock().epoch;
+
+        let transfer = a
+            .take_producer_for_rehome(handle, rebuilt)
+            .expect("an established, current producer is eligible");
+        assert_eq!(transfer.handle(), handle);
+        assert!(format!("{transfer:?}").contains("ProducerTransfer"));
+        assert!(a.producer(handle).is_none());
+        assert_eq!(a.in_flight_publish_snapshot_len(handle), 0);
+        assert!(
+            a.take_outcome(PendingOpKey::Send(handle, receipted))
+                .is_none()
+        );
+        assert!(
+            a.poll_driver_retry().is_none(),
+            "the queued retry for the moved handle is discarded"
+        );
+        assert!(
+            drain_outbound_commands(&mut a).is_empty(),
+            "no close is staged on the old owner"
+        );
+
+        let (opened, wakers) = b
+            .adopt_producer(transfer, Instant::now())
+            .expect("the new owner adopts it");
+        let opened = opened.expect("a handshaked owner re-attaches at once");
+        assert_eq!(wakers.len(), 1, "the slab waker travels");
+        for waker in wakers {
+            waker.wake();
+        }
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+        let commands = drain_outbound_commands(&mut b);
+        let open = commands
+            .iter()
+            .find_map(|cmd| cmd.producer.as_ref())
+            .expect("CommandProducer on the new owner");
+        assert_eq!(open.producer_id, handle.0);
+        assert_eq!(open.request_id, opened.0);
+        assert_eq!(open.producer_name.as_deref(), Some("rehome-935"));
+        assert_eq!(open.epoch, Some(epoch + 1));
+        assert!(
+            sent_sequence_ids(&commands).is_empty(),
+            "gate shut until success"
+        );
+        assert!(matches!(
+            b.take_outcome(PendingOpKey::Send(handle, receipted)),
+            Some(OpOutcome::SendReceipt { .. })
+        ));
+
+        ack_producer_success(&mut b, opened.0);
+        assert_eq!(
+            sent_sequence_ids(&drain_outbound_commands(&mut b)),
+            vec![snapshotted.0, staged.0],
+            "snapshots first, then the staged send, with their original sequence ids"
+        );
+        assert!(drain_outbound_commands(&mut a).is_empty());
+        assert_eq!(
+            b.producer(handle).expect("slot").handle_state(),
+            crate::HandleState::Ready
+        );
+    }
+
+    /// Issue #935: a destination that already holds the id, or whose driver has exited,
+    /// refuses the transfer untouched; restoring it on the origin re-arms the in-place
+    /// re-attach with the same failed request id.
+    #[test]
+    fn adopt_refuses_a_duplicate_handle_and_restore_reinserts_on_origin() {
+        // No shared allocator: both connections number their first producer 0.
+        let mut a = rehome_connection(None);
+        let mut b = rehome_connection(None);
+        let handle = rehome_producer(&mut a);
+        let squatter = rehome_producer(&mut b);
+        assert_eq!(handle, squatter);
+        let failed = rehome_failed_producer(&mut a, handle);
+        let transfer = a
+            .take_producer_for_rehome(handle, failed)
+            .expect("eligible");
+        let transfer = b
+            .adopt_producer(transfer, Instant::now())
+            .expect_err("a duplicate id is refused");
+        let mut dead = rehome_connection(None);
+        rehome_handshake(&mut dead);
+        dead.fail_all_pending("driver exited");
+        let transfer = dead
+            .adopt_producer(transfer, Instant::now())
+            .expect_err("a connection whose driver exited is refused");
+        // Never reset and still on its first handshake: no rebuild would ever open it.
+        let mut fresh = rehome_connection(None);
+        let transfer = fresh
+            .adopt_producer(transfer, Instant::now())
+            .expect_err("a connection still on its first handshake is refused");
+        fresh.begin_handshake().expect("handshake");
+        let transfer = fresh
+            .adopt_producer(transfer, Instant::now())
+            .expect_err("a connection mid first handshake is refused");
+        let mut closed = rehome_connection(None);
+        rehome_handshake(&mut closed);
+        closed.close();
+        let transfer = closed
+            .adopt_producer(transfer, Instant::now())
+            .expect_err("a user-closed connection is refused");
+        a.restore_producer(transfer);
+        assert!(a.producer(handle).is_some());
+        let retried = a
+            .retry_producer_open_if_current(handle, failed)
+            .expect("the restored producer re-attaches in place");
+        assert!(drain_outbound_commands(&mut a).iter().any(|cmd| {
+            cmd.producer
+                .as_ref()
+                .is_some_and(|open| open.request_id == retried.0)
+        }));
+
+        let consumer = rehome_consumer(&mut a);
+        let squatter = rehome_consumer(&mut b);
+        assert_eq!(consumer, squatter);
+        let failed = rehome_failed_consumer(&mut a, consumer);
+        let transfer = a
+            .take_consumer_for_rehome(consumer, failed)
+            .expect("eligible");
+        assert_eq!(transfer.handle(), consumer);
+        assert!(format!("{transfer:?}").contains("ConsumerTransfer"));
+        let transfer = b
+            .adopt_consumer(transfer)
+            .expect_err("a duplicate id is refused");
+        let transfer = dead
+            .adopt_consumer(transfer)
+            .expect_err("a connection whose driver exited is refused");
+        let transfer = fresh
+            .adopt_consumer(transfer)
+            .expect_err("a connection mid first handshake is refused");
+        let transfer = closed
+            .adopt_consumer(transfer)
+            .expect_err("a user-closed connection is refused");
+        a.restore_consumer(transfer);
+        assert!(a.consumer(consumer).is_some());
+        assert!(
+            a.retry_consumer_subscribe_if_current(consumer, failed)
+                .is_some(),
+            "the restored consumer re-subscribes in place"
+        );
+    }
+
+    /// Issue #935: only an established, open, non-terminal handle whose failed request is
+    /// still current may leave its connection.
+    #[test]
+    fn take_for_rehome_ignores_superseded_closed_or_terminal_handles() {
+        let mut conn = rehome_connection(None);
+        let handle = rehome_producer(&mut conn);
+        assert!(
+            conn.take_producer_for_rehome(ProducerHandle(99), RequestId(0))
+                .is_none(),
+            "unknown handle"
+        );
+        let failed = rehome_failed_producer(&mut conn, handle);
+        let newer = conn
+            .retry_producer_open_if_current(handle, failed)
+            .expect("re-issue");
+        assert!(
+            conn.take_producer_for_rehome(handle, failed).is_none(),
+            "a superseded leg"
+        );
+        let _ = conn.close_producer(handle);
+        assert!(
+            conn.take_producer_for_rehome(handle, newer).is_none(),
+            "a user-closed producer"
+        );
+
+        // Terminal: the opt-in limit terminalizes on the first failure.
+        let mut conn = rehome_connection(None);
+        let handle = rehome_producer(&mut conn);
+        conn.set_established_reattach_limit(Some(0));
+        let rid = detach_established_producer(&mut conn, handle);
+        feed_reattach_error(&mut conn, rid, pb::ServerError::ServiceNotReady);
+        assert!(
+            conn.take_producer_for_rehome(handle, rid).is_none(),
+            "terminal"
+        );
+
+        // Provisional: an initial open still in flight is the client open loop's.
+        let mut conn = rehome_connection(None);
+        rehome_handshake(&mut conn);
+        let rid = RequestId(conn.peek_next_request_id_for_test());
+        let handle = conn.create_producer(CreateProducerRequest::default());
+        assert!(
+            conn.take_producer_for_rehome(handle, rid).is_none(),
+            "a provisional producer"
+        );
+        let rid = RequestId(conn.peek_next_request_id_for_test());
+        let consumer = conn.subscribe(SubscribeRequest::default());
+        assert!(
+            conn.take_consumer_for_rehome(consumer, rid).is_none(),
+            "a provisional consumer"
+        );
+
+        // Consumer: superseded, then closed.
+        let mut conn = rehome_connection(None);
+        let consumer = rehome_consumer(&mut conn);
+        let failed = rehome_failed_consumer(&mut conn, consumer);
+        let newer = conn
+            .retry_consumer_subscribe_if_current(consumer, failed)
+            .expect("re-issue");
+        assert!(conn.take_consumer_for_rehome(consumer, failed).is_none());
+        let _ = conn.close_consumer(consumer, Instant::now());
+        assert!(conn.take_consumer_for_rehome(consumer, newer).is_none());
+    }
+
+    /// Issue #935: a destination that is reconnecting only stores the handle; the rebuild
+    /// after its next handshake re-attaches it.
+    #[test]
+    fn adopt_on_a_disconnected_connection_defers_to_rebuild() {
+        let ids = std::sync::Arc::new(crate::HandleIdAllocator::new());
+        let mut a = rehome_connection(Some(&ids));
+        let mut b = rehome_connection(Some(&ids));
+        let producer = rehome_producer(&mut a);
+        let consumer = rehome_consumer(&mut a);
+        rehome_handshake(&mut b);
+        b.mark_disconnected();
+
+        let failed = rehome_failed_producer(&mut a, producer);
+        let transfer = a
+            .take_producer_for_rehome(producer, failed)
+            .expect("eligible");
+        let (opened, _) = b
+            .adopt_producer(transfer, Instant::now())
+            .expect("a reconnecting owner adopts");
+        assert!(opened.is_none(), "nothing is emitted before the handshake");
+        let failed = rehome_failed_consumer(&mut a, consumer);
+        let _ = a
+            .consumer(consumer)
+            .expect("slot")
+            .state
+            .lock()
+            .register_receive_waker(futures_noop_waker());
+        // A seek whose future was dropped: its forgotten request is dropped with the move.
+        let seek = a.seek(consumer, SeekTarget::PublishTime(0));
+        assert!(a.abandon_consumer_seek_waiter(consumer, seek));
+        let transfer = a
+            .take_consumer_for_rehome(consumer, failed)
+            .expect("eligible");
+        assert!(!a.has_pending_request_for_test(seek));
+        let (subscribed, wakers) = b.adopt_consumer(transfer).expect("adopted");
+        assert!(subscribed.is_none());
+        assert_eq!(wakers.len(), 1, "the parked receive waker is handed back");
+        assert!(drain_outbound_commands(&mut b).is_empty());
+
+        b.reset();
+        rehome_handshake(&mut b);
+        assert_eq!(b.rebuild_producers().len(), 1);
+        assert_eq!(b.rebuild_consumers().len(), 1);
+        let commands = drain_outbound_commands(&mut b);
+        assert!(commands.iter().any(|cmd| {
+            cmd.producer
+                .as_ref()
+                .is_some_and(|open| open.producer_id == producer.0)
+        }));
+        assert!(commands.iter().any(|cmd| {
+            cmd.subscribe
+                .as_ref()
+                .is_some_and(|sub| sub.consumer_id == consumer.0)
+        }));
+    }
+
+    /// Issue #935: the handshake reaches `Connected` inside `handle_bytes` and the supervisor
+    /// rebuilds in a later lock section. An adoption in between must leave the handle to that
+    /// rebuild, or the producer would be opened twice (epoch + 1, then epoch + 2) and the
+    /// consumer subscribed twice. Once the rebuild has run, an adoption emits at once again.
+    #[test]
+    fn adopt_between_handshake_and_owed_rebuild_defers_to_rebuild() {
+        let ids = std::sync::Arc::new(crate::HandleIdAllocator::new());
+        let mut a = rehome_connection(Some(&ids));
+        let mut b = rehome_connection(Some(&ids));
+        let producer = rehome_producer(&mut a);
+        let consumer = rehome_consumer(&mut a);
+        let late = rehome_producer(&mut a);
+        rehome_handshake(&mut b);
+        b.reset();
+        rehome_handshake(&mut b);
+        assert!(b.is_connected());
+
+        let failed = rehome_failed_producer(&mut a, producer);
+        let transfer = a
+            .take_producer_for_rehome(producer, failed)
+            .expect("eligible");
+        let (opened, _) = b.adopt_producer(transfer, Instant::now()).expect("adopted");
+        assert!(opened.is_none(), "the owed rebuild opens it");
+        let failed = rehome_failed_consumer(&mut a, consumer);
+        let transfer = a
+            .take_consumer_for_rehome(consumer, failed)
+            .expect("eligible");
+        let (subscribed, _) = b.adopt_consumer(transfer).expect("adopted");
+        assert!(subscribed.is_none(), "the owed rebuild subscribes it");
+        assert!(drain_outbound_commands(&mut b).is_empty());
+
+        assert_eq!(b.rebuild_producers().len(), 1);
+        assert_eq!(b.rebuild_consumers().len(), 1);
+        let commands = drain_outbound_commands(&mut b);
+        let producer_opens = commands
+            .iter()
+            .filter(|cmd| {
+                cmd.producer
+                    .as_ref()
+                    .is_some_and(|o| o.producer_id == producer.0)
+            })
+            .count();
+        let subscribes = commands
+            .iter()
+            .filter(|cmd| {
+                cmd.subscribe
+                    .as_ref()
+                    .is_some_and(|s| s.consumer_id == consumer.0)
+            })
+            .count();
+        assert_eq!((producer_opens, subscribes), (1, 1));
+
+        // The rebuild has run: the next adoption re-attaches at once.
+        let failed = rehome_failed_producer(&mut a, late);
+        let transfer = a.take_producer_for_rehome(late, failed).expect("eligible");
+        let (opened, _) = b.adopt_producer(transfer, Instant::now()).expect("adopted");
+        assert!(opened.is_some());
+    }
+
+    /// Issue #935: a consumer takes its receive queue, its parked receive wakers and its
+    /// observable events with it. What its old connection issued for it is settled there:
+    /// the in-flight acknowledgement fails at once (#346), the awaited seek and
+    /// last-message-id fail with `ServiceNotReady`, and the seek's frozen queue is restored.
+    #[test]
+    fn take_and_adopt_consumer_moves_queue_and_fails_orphaned_acks_seek_and_last_message_id() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        let ids = Arc::new(crate::HandleIdAllocator::new());
+        let mut a = rehome_connection(Some(&ids));
+        let mut b = rehome_connection(Some(&ids));
+        let handle = rehome_consumer(&mut a);
+        rehome_handshake(&mut b);
+        a.handle_bytes(
+            Instant::now(),
+            &message_frame(handle.0, &regular_metadata(), b"queued"),
+        )
+        .expect("deliver");
+        assert_eq!(
+            a.consumer(handle).expect("slot").state.lock().queue.len(),
+            1
+        );
+        let failed = rehome_failed_consumer(&mut a, handle);
+
+        let ack = a.ack(
+            handle,
+            AckRequest {
+                message_ids: vec![MessageId {
+                    ledger_id: 1,
+                    entry_id: 1,
+                    partition: -1,
+                    batch_index: -1,
+                    batch_size: -1,
+                }],
+                ack_type: pb::command_ack::AckType::Individual,
+                properties: Vec::new(),
+                txn_id: None,
+            },
+            Instant::now(),
+        );
+        let last = a.get_last_message_id(handle);
+        let seek = a.seek(handle, SeekTarget::PublishTime(0));
+        a.handle_bytes(Instant::now(), &active_consumer_change_frame(handle, true))
+            .expect("active change");
+        let counter = Arc::new(ReattachCountingWake(std::sync::atomic::AtomicUsize::new(0)));
+        let _ = a
+            .consumer(handle)
+            .expect("slot")
+            .state
+            .lock()
+            .register_receive_waker(Arc::clone(&counter).into());
+        let _ = drain_outbound_commands(&mut a);
+
+        let transfer = a
+            .take_consumer_for_rehome(handle, failed)
+            .expect("eligible");
+        assert_eq!(
+            counter.0.load(Ordering::SeqCst),
+            1,
+            "rolling the seek back makes the restored queue receivable again"
+        );
+        assert!(a.consumer(handle).is_none());
+        assert!(matches!(
+            a.take_outcome(PendingOpKey::Request(ack)),
+            Some(OpOutcome::Error { code: -1, .. })
+        ));
+        for rid in [last, seek] {
+            match a.take_outcome(PendingOpKey::Request(rid)) {
+                Some(OpOutcome::Error { code, message, .. }) => {
+                    assert_eq!(code, pb::ServerError::ServiceNotReady as i32);
+                    assert_eq!(message, CONSUMER_REHOMED_MESSAGE);
+                }
+                other => panic!("expected the re-home error, got {other:?}"),
+            }
+            assert!(!a.has_pending_request_for_test(rid));
+        }
+
+        let (subscribed, wakers) = b.adopt_consumer(transfer).expect("adopted");
+        let subscribed = subscribed.expect("a handshaked owner re-subscribes at once");
+        assert!(
+            wakers.is_empty(),
+            "the rollback already drained the parked waker"
+        );
+        let slot = b.consumer(handle).expect("slot").clone();
+        assert_eq!(
+            slot.state.lock().queue.len(),
+            1,
+            "the seek's frozen queue is restored"
+        );
+        assert!(slot.state.lock().pending_seek.is_none());
+        assert_eq!(
+            slot.state.lock().is_active,
+            Some(true),
+            "the active state travels in the slot"
+        );
+        let commands = drain_outbound_commands(&mut b);
+        let sub = commands
+            .iter()
+            .find_map(|cmd| cmd.subscribe.as_ref())
+            .expect("CommandSubscribe on the new owner");
+        assert_eq!(sub.consumer_id, handle.0);
+        assert_eq!(sub.request_id, subscribed.0);
+        feed_subscribe_success(&mut b, subscribed.0);
+        assert!(
+            drain_outbound_commands(&mut b).iter().any(|cmd| cmd
+                .flow
+                .as_ref()
+                .is_some_and(|flow| flow.consumer_id == handle.0)),
+            "the deferred initial flow follows the re-subscribe's success"
+        );
+        assert!(drain_outbound_commands(&mut a).is_empty());
     }
 
     /// Issue #935: the typed slot API keeps the cause a runtime needs to map a rejected send.

@@ -57,6 +57,9 @@ static TEST_LOCK: TokioMutex<()> = TokioMutex::const_new(());
 struct SessionRecord {
     connect_proxy_to_broker_url: Option<String>,
     frames: Vec<i32>,
+    /// `producer_id` of every `CommandProducer` and `consumer_id` of every
+    /// `CommandSubscribe` this session received, as `(frame kind, id)`.
+    handle_ids: Vec<(i32, u64)>,
 }
 
 /// Spawn a fake single-broker Pulsar on `127.0.0.1:0`. Returns the bound address
@@ -128,7 +131,16 @@ async fn handle_session(
                         .clone_from(&c.proxy_to_broker_url);
                 }
             } else {
-                sessions.lock()[session_idx].frames.push(kind);
+                let mut sessions = sessions.lock();
+                let record = &mut sessions[session_idx];
+                record.frames.push(kind);
+                let id = frame
+                    .command
+                    .producer
+                    .as_ref()
+                    .map(|p| p.producer_id)
+                    .or_else(|| frame.command.subscribe.as_ref().map(|s| s.consumer_id));
+                record.handle_ids.extend(id.map(|id| (kind, id)));
             }
 
             handle_frame(&frame, &mut out_buf);
@@ -501,5 +513,93 @@ async fn dropped_bootstrap_sibling_follows_the_service_url_provider() {
         (2, 1),
         "a bootstrap sibling must re-dial the provider's current service URL (C) after its socket \
          drops (sessions accepted: A={accepted_by_a}, C={accepted_by_c})",
+    );
+}
+
+/// Producer and consumer ids are client-wide (issue #935, ADR-0157): the bootstrap and its
+/// sibling number their handles from one allocator, Java `PulsarClientImpl#newProducerId`
+/// style, so no id is reused across the client's pooled connections. Before, every
+/// connection numbered from `0` on its own.
+///
+/// Moonpool twin: `crates/magnetar-runtime-moonpool/tests/connections_per_broker.rs`'s test of
+/// the same name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handle_ids_are_unique_across_pool_connections() {
+    let _guard = TEST_LOCK.lock().await;
+    let (url, sessions) = spawn_broker().await;
+
+    let client = tokio::time::timeout(
+        TEST_OPERATION_TIMEOUT,
+        Client::connect(&url, ConnectionConfig::default()),
+    )
+    .await
+    .expect("connect did not time out")
+    .expect("connect ok")
+    .with_connections_per_broker(2);
+
+    let mut producers = Vec::new();
+    let mut consumers = Vec::new();
+    for i in 0..2 {
+        producers.push(
+            tokio::time::timeout(
+                TEST_OPERATION_TIMEOUT,
+                client.open_producer(CreateProducerRequest {
+                    topic: format!("persistent://public/default/cpb-ids-{i}"),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("open_producer did not time out")
+            .expect("open_producer ok"),
+        );
+        consumers.push(
+            tokio::time::timeout(
+                TEST_OPERATION_TIMEOUT,
+                client.subscribe(SubscribeRequest {
+                    topic: format!("persistent://public/default/cpb-ids-{i}"),
+                    subscription: format!("cpb-ids-sub-{i}"),
+                    receiver_queue_size: 16,
+                    durable: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("subscribe did not time out")
+            .expect("subscribe ok"),
+        );
+    }
+
+    let snapshot = sessions.lock().clone();
+    if let Some(d) = client.take_driver() {
+        d.abort();
+    }
+    drop(producers);
+    drop(consumers);
+    drop(client);
+
+    assert_eq!(snapshot.len(), 2, "bootstrap + one sibling: {snapshot:?}");
+    let ids_of = |kind: pb::base_command::Type| {
+        let mut ids: Vec<u64> = snapshot
+            .iter()
+            .flat_map(|s| s.handle_ids.iter())
+            .filter(|(k, _)| *k == kind as i32)
+            .map(|(_, id)| *id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(
+        ids_of(pb::base_command::Type::Producer),
+        vec![0, 1],
+        "producer ids are unique across the two connections: {snapshot:?}"
+    );
+    assert_eq!(
+        ids_of(pb::base_command::Type::Subscribe),
+        vec![0, 1],
+        "consumer ids are unique across the two connections: {snapshot:?}"
+    );
+    assert!(
+        snapshot.iter().all(|s| s.handle_ids.len() == 2),
+        "each connection served one producer and one consumer: {snapshot:?}"
     );
 }

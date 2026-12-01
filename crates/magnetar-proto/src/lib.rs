@@ -89,6 +89,7 @@ pub mod dag_watch;
 pub mod error;
 pub mod event;
 pub mod frame;
+pub mod handle_ids;
 pub mod handle_state;
 pub mod health_probe;
 pub(crate) mod log_fields;
@@ -146,10 +147,10 @@ pub use crate::buggify::Buggify;
 pub use crate::buggify::{BuggifyFilter, BuggifyRng};
 pub use crate::cluster_failover::ControlledClusterFailover;
 pub use crate::conn::{
-    AckRequest, Connection, ConnectionConfig, CreateProducerRequest, CryptoFailureAction,
-    HandshakeState, KeySharedConfig, MAX_TRANSIENT_OPEN_RETRIES, MemoryLimitPolicy, OpOutcome,
-    PendingOpKey, ReattachDecision, ReattachFailureSource, ReattachTarget, RedirectUrlAllowList,
-    SeekTarget, SubscribeRequest,
+    AckRequest, Connection, ConnectionConfig, ConsumerTransfer, CreateProducerRequest,
+    CryptoFailureAction, HandshakeState, KeySharedConfig, MAX_TRANSIENT_OPEN_RETRIES,
+    MemoryLimitPolicy, OpOutcome, PendingOpKey, ProducerTransfer, ReattachDecision,
+    ReattachFailureSource, ReattachTarget, RedirectUrlAllowList, SeekTarget, SubscribeRequest,
 };
 pub use crate::consumer::{ConsumerIdentity, ConsumerSlot, ConsumerStats, ShadowTopicMetadata};
 pub use crate::crypto::{EncryptError, MessageDecryptor, MessageEncryptor};
@@ -172,6 +173,7 @@ pub use crate::frame::{
     DECOMPRESSION_VALIDATION_SLACK, Frame, FrameError, MAGIC_BROKER_ENTRY_METADATA, MAGIC_CRC32C,
     MAX_FRAME_SIZE, Payload, ZSTD_MIN_WINDOW_SIZE, decode_one, encode_command, encode_payload,
 };
+pub use crate::handle_ids::HandleIdAllocator;
 pub use crate::handle_state::HandleState;
 pub use crate::health_probe::{
     BrokerEndpointScheme, HealthProbe, broker_authority, broker_endpoint_scheme, probe_authority,

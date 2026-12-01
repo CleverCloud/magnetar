@@ -356,6 +356,7 @@ impl<P: Providers> Client<P> {
             established_reattach_limit: Arc::new(Mutex::new(None)),
             // ADR-0111: every pooled connection shares the bootstrap's budget.
             memory_limit: shared.memory_limit.clone(),
+            handle_ids: install_handle_ids(&shared),
             providers: engine.providers().clone(),
             tls_config: None,
             service_url_provider,
@@ -404,6 +405,7 @@ impl<P: Providers> Client<P> {
             operation_retry: Arc::new(Mutex::new(magnetar_proto::OperationRetryConfig::default())),
             established_reattach_limit: Arc::new(Mutex::new(None)),
             memory_limit: shared.memory_limit.clone(),
+            handle_ids: install_handle_ids(&shared),
             providers: engine.providers().clone(),
             tls_config: Some(tls_config),
             service_url_provider,
@@ -943,8 +945,17 @@ impl<P: Providers> Client<P> {
         // Bootstrap-equality fast path: same `host:port` as the connect-time URL → reuse the
         // bootstrap connection. Saves one TCP handshake on every single-broker / bootstrap-broker
         // lookup, and keeps existing single-broker tests on exactly one socket (no spurious pool
-        // entry). Mirrors the tokio engine's identically-named bypass.
-        if physical == pool.bootstrap_addr() {
+        // entry). Mirrors the tokio engine's identically-named bypass, through the same
+        // `same_host_port` rule `magnetar_proto::lookup::target_identity` applies, so a handle's
+        // broker identity names exactly the connection this routes to (issue #935, ADR-0157).
+        let bootstrap = crate::transport::split_host_port(pool.bootstrap_addr()).ok();
+        let resolved = crate::transport::split_host_port(&physical).ok();
+        if resolved
+            .zip(bootstrap)
+            .is_some_and(|((host, port), bootstrap)| {
+                magnetar_proto::lookup::same_host_port(host, port, bootstrap)
+            })
+        {
             // Bootstrap broker — same fan-out as the `Direct { broker_url: None }`
             // path: index 0 reuses the bootstrap connection, siblings (index ≥ 1)
             // ride dedicated pool entries dialled to the same broker (ADR-0073, #314).
@@ -2280,6 +2291,19 @@ impl Drop for TopicWatcherLease {
 /// [ADR-0087]: https://github.com/CleverCloud/magnetar/blob/main/specs/adr/0087-unify-broker-url-authority-parsers.md
 fn proxy_broker_authority(input: &str) -> Result<String, ClientError> {
     magnetar_proto::probe_authority(input).ok_or_else(|| unusable_broker_authority(input))
+}
+
+/// Give a pooled client one producer / consumer id source (issue #935, ADR-0157): install a
+/// fresh allocator on the bootstrap connection and return it for the pool factory, so every
+/// pooled connection numbers its handles from the same counters. Mirrors the tokio engine's
+/// supervised constructor.
+fn install_handle_ids(shared: &ConnectionShared) -> Arc<magnetar_proto::HandleIdAllocator> {
+    let handle_ids = Arc::new(magnetar_proto::HandleIdAllocator::new());
+    shared
+        .inner
+        .lock()
+        .set_handle_id_allocator(handle_ids.clone());
+    handle_ids
 }
 
 fn unusable_broker_authority(input: &str) -> ClientError {
