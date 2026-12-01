@@ -444,6 +444,12 @@ impl Client {
         // into `ConnectionShared` (ADR-0052, extended to the handshake).
         let operation_timeout = config.operation_timeout;
         let shared = ConnectionShared::with_auth(config, auth_provider.clone());
+        // Issue #935 (ADR-0157): one id source for the bootstrap and every pooled connection.
+        let handle_ids = Arc::new(magnetar_proto::HandleIdAllocator::new());
+        shared
+            .inner
+            .lock()
+            .set_handle_id_allocator(handle_ids.clone());
 
         let factory = ConnectionFactory {
             url: url.clone(),
@@ -453,6 +459,7 @@ impl Client {
             established_reattach_limit: Arc::new(Mutex::new(None)),
             // ADR-0111: every pooled connection shares the bootstrap's budget.
             memory_limit: shared.memory_limit.clone(),
+            handle_ids,
             auth_provider,
             service_url_provider: service_url_provider.clone(),
             dns_resolver: dns_resolver.clone(),
@@ -1218,8 +1225,15 @@ impl Client {
         // bootstrap connection. Saves one TCP/TLS handshake on every single-broker /
         // bootstrap-broker lookup, and keeps existing single-broker tests on exactly one
         // socket (no spurious pool entry).
+        // `same_host_port` is also the rule `magnetar_proto::lookup::target_identity` applies,
+        // so a handle's broker identity names exactly the connection this routes to
+        // (issue #935, ADR-0157).
         let bootstrap = pool.bootstrap_url();
-        if parsed.host == bootstrap.host && parsed.port == bootstrap.port {
+        if magnetar_proto::lookup::same_host_port(
+            &parsed.host,
+            parsed.port,
+            bootstrap.socket_addr(),
+        ) {
             // Bootstrap broker — same fan-out as the `Direct { broker_url: None }`
             // path: index 0 reuses the bootstrap connection, siblings (index ≥ 1)
             // ride dedicated pool entries dialled to the same broker (ADR-0073, #314).

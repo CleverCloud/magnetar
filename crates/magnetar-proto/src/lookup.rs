@@ -145,6 +145,91 @@ pub fn is_partition_topic(topic: &str) -> bool {
     topic_partition_index(topic).is_some()
 }
 
+/// Which broker a connection talks to, as far as handle placement is concerned (issue #935,
+/// ADR-0157).
+///
+/// The `connections_per_broker` fan-out index is deliberately NOT part of the identity: two
+/// sibling connections to the same broker are the same broker, so a handle never moves between
+/// siblings. Computed by [`target_identity`] for a lookup answer and stamped by the engines on
+/// every connection they create, so "the owner moved" is a plain equality test with no dial.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum BrokerIdentity {
+    /// The broker behind the client's service URL: the bootstrap connection and its
+    /// `connections_per_broker` siblings.
+    Bootstrap,
+    /// A broker dialled directly by the multi-broker DIRECT routing path (ADR-0039).
+    Direct {
+        /// Host the pool dials, as the engine parsed it from the advertised broker URL.
+        host: String,
+        /// Port the pool dials.
+        port: u16,
+    },
+    /// A backend broker reached through the Pulsar proxy on the service URL, named by the
+    /// `CommandConnect.proxy_to_broker_url` the pool entry carries.
+    Proxy {
+        /// The advertised broker URL the proxy forwards to.
+        broker_url: String,
+    },
+}
+
+/// A lookup answer's routing decision, borrowed from the engine's own routing enum so the
+/// identity rule lives in one sans-io place ([`target_identity`]).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteTarget<'a> {
+    /// DIRECT routing. `None` when the lookup advertised no broker URL, so the data plane
+    /// rides the connection the lookup landed on; otherwise the advertised broker's parsed
+    /// `(host, port)`.
+    Direct(Option<(&'a str, u16)>),
+    /// Proxy routing to the named backend broker URL.
+    Proxy(&'a str),
+}
+
+/// Whether `(host, port)` names the bootstrap broker.
+///
+/// This is the exact predicate both engines' `resolve_direct_broker` use to reuse the
+/// bootstrap connection instead of dialling a DIRECT pool entry, so "same broker" in
+/// [`target_identity`] means precisely "the engine would route there".
+#[must_use]
+pub fn same_host_port(host: &str, port: u16, bootstrap: (&str, u16)) -> bool {
+    host == bootstrap.0 && port == bootstrap.1
+}
+
+/// The [`BrokerIdentity`] an engine routes `target` to (issue #935, ADR-0157).
+///
+/// - A client with no connection pool (`has_pool == false`) only ever has its bootstrap connection,
+///   so every answer is [`BrokerIdentity::Bootstrap`].
+/// - `Direct(None)` rides the connection the lookup landed on, so it inherits `landed_on`'s
+///   identity (`None` when that connection carries none).
+/// - `Direct(Some((host, port)))` is the bootstrap when [`same_host_port`] says so, otherwise a
+///   DIRECT pool entry.
+/// - `Proxy(url)` is the proxy pool entry for `url`.
+#[must_use]
+pub fn target_identity(
+    target: RouteTarget<'_>,
+    bootstrap: (&str, u16),
+    landed_on: Option<&BrokerIdentity>,
+    has_pool: bool,
+) -> Option<BrokerIdentity> {
+    if !has_pool {
+        return Some(BrokerIdentity::Bootstrap);
+    }
+    match target {
+        RouteTarget::Direct(None) => landed_on.cloned(),
+        RouteTarget::Direct(Some((host, port))) if same_host_port(host, port, bootstrap) => {
+            Some(BrokerIdentity::Bootstrap)
+        }
+        RouteTarget::Direct(Some((host, port))) => Some(BrokerIdentity::Direct {
+            host: host.to_owned(),
+            port,
+        }),
+        RouteTarget::Proxy(broker_url) => Some(BrokerIdentity::Proxy {
+            broker_url: broker_url.to_owned(),
+        }),
+    }
+}
+
 /// In-flight state for a single lookup request.
 #[derive(Debug, Clone)]
 pub(crate) struct LookupRequest {
@@ -380,6 +465,87 @@ mod tests {
             hops_remaining: MAX_LOOKUP_REDIRECTS,
             chain_origin: RequestId(1),
         }
+    }
+
+    /// Issue #935 (ADR-0157): the identity rule the re-home decision compares against.
+    #[test]
+    fn broker_identity_truth_table() {
+        let bootstrap = ("broker-a", 6650);
+        let landed = BrokerIdentity::Direct {
+            host: "broker-b".to_owned(),
+            port: 6650,
+        };
+        // No pool: every answer rides the bootstrap, whatever it names.
+        for target in [
+            RouteTarget::Direct(None),
+            RouteTarget::Direct(Some(("broker-b", 6650))),
+            RouteTarget::Proxy("pulsar://broker-b:6650"),
+        ] {
+            assert_eq!(
+                target_identity(target, bootstrap, Some(&landed), false),
+                Some(BrokerIdentity::Bootstrap),
+            );
+        }
+        // `Direct(None)` inherits the identity of the connection the lookup landed on.
+        assert_eq!(
+            target_identity(RouteTarget::Direct(None), bootstrap, Some(&landed), true),
+            Some(landed.clone()),
+        );
+        assert_eq!(
+            target_identity(RouteTarget::Direct(None), bootstrap, None, true),
+            None,
+        );
+        // The bootstrap's own host:port is the bootstrap, not a DIRECT entry.
+        assert_eq!(
+            target_identity(
+                RouteTarget::Direct(Some(("broker-a", 6650))),
+                bootstrap,
+                Some(&landed),
+                true,
+            ),
+            Some(BrokerIdentity::Bootstrap),
+        );
+        // A different port is a different broker.
+        assert_eq!(
+            target_identity(
+                RouteTarget::Direct(Some(("broker-a", 6651))),
+                bootstrap,
+                None,
+                true,
+            ),
+            Some(BrokerIdentity::Direct {
+                host: "broker-a".to_owned(),
+                port: 6651,
+            }),
+        );
+        assert_eq!(
+            target_identity(
+                RouteTarget::Proxy("pulsar://broker-b:6650"),
+                bootstrap,
+                None,
+                true,
+            ),
+            Some(BrokerIdentity::Proxy {
+                broker_url: "pulsar://broker-b:6650".to_owned(),
+            }),
+        );
+        // The identity has no fan-out index: two siblings to one broker compare equal.
+        let first = target_identity(
+            RouteTarget::Direct(Some(("broker-b", 6650))),
+            bootstrap,
+            None,
+            true,
+        );
+        let second = target_identity(
+            RouteTarget::Direct(Some(("broker-b", 6650))),
+            bootstrap,
+            None,
+            true,
+        );
+        assert_eq!(first, second);
+        assert!(same_host_port("broker-a", 6650, bootstrap));
+        assert!(!same_host_port("broker-a", 6651, bootstrap));
+        assert!(!same_host_port("broker-b", 6650, bootstrap));
     }
 
     #[test]
