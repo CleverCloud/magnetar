@@ -68,7 +68,7 @@ fn run_one_refused_transaction(
     ordinal: u64,
     action: TxnAction,
 ) -> (usize, usize) {
-    let new_request = conn.new_txn(Duration::from_secs(60));
+    let new_request = conn.new_txn(Duration::from_mins(1));
     feed(
         conn,
         now,

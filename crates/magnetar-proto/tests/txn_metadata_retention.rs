@@ -54,7 +54,7 @@ fn feed(conn: &mut Connection, now: Instant, command: &pb::BaseCommand) {
 /// Opens one transaction, asserting the broker's `CommandNewTxnResponse` resolved it, and returns
 /// its id; the transaction stays open.
 fn open_one_transaction(conn: &mut Connection, now: Instant, ordinal: u64) -> TxnId {
-    let new_request = conn.new_txn(Duration::from_secs(60));
+    let new_request = conn.new_txn(Duration::from_mins(1));
     feed(
         conn,
         now,

@@ -24,7 +24,7 @@ use common::frame_proxy::{FrameProxy, authority};
 use common::pulsar::start_pulsar;
 
 /// Far beyond the test: the send must resolve through its replay, not through `send_timeout`.
-const SEND_TIMEOUT: Duration = Duration::from_secs(120);
+const SEND_TIMEOUT: Duration = Duration::from_mins(2);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_flush_waits_for_the_send_a_reconnect_relocated()
@@ -74,7 +74,7 @@ async fn e2e_flush_waits_for_the_send_a_reconnect_relocated()
         "the client must have a connection through the proxy"
     );
     tokio::time::timeout(
-        Duration::from_secs(60),
+        Duration::from_mins(1),
         proxy.wait_until(|p| p.holding() > 0),
     )
     .await

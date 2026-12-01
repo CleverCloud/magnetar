@@ -82,7 +82,7 @@ fn second_end_behind_a_cancelled_first(
     let _ = conn.poll_event();
     let _ = conn.poll_transmit();
 
-    let new_request = conn.new_txn(Duration::from_secs(60));
+    let new_request = conn.new_txn(Duration::from_mins(1));
     feed(
         conn,
         now,

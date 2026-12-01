@@ -357,7 +357,7 @@ async fn send_recovers_after_an_unanswered_reattach_reaches_its_deadline() {
                 HANG_GUARD,
                 client.open_producer(CreateProducerRequest {
                     topic: "persistent://public/default/open-deadline-887-moonpool".to_owned(),
-                    send_timeout: Some(Duration::from_secs(120)),
+                    send_timeout: Some(Duration::from_mins(2)),
                     ..Default::default()
                 }),
             )
@@ -523,7 +523,7 @@ async fn unanswered_reattach_fails_the_send_once_the_retry_budget_is_exhausted()
                         .to_owned(),
                     // Two orders of magnitude above the open deadline: an `Err` inside the
                     // window below cannot have come from the send timeout.
-                    send_timeout: Some(Duration::from_secs(120)),
+                    send_timeout: Some(Duration::from_mins(2)),
                     ..Default::default()
                 }),
             )

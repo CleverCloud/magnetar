@@ -167,7 +167,7 @@ fn send_outcome_kind(
 
     let _ = conn.rebuild_producers();
     let _ = conn.rebuild_consumers();
-    conn.handle_timeout(t0 + SEND_TIMEOUT + Duration::from_secs(3600));
+    conn.handle_timeout(t0 + SEND_TIMEOUT + Duration::from_hours(1));
 
     outcome_kind(
         conn.take_outcome(PendingOpKey::Send(producer, seq))

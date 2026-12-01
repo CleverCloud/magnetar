@@ -92,7 +92,7 @@ const RECEIVER_QUEUE_SIZE: usize = 4;
 const ACK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Budget for the replacement consumer to collect everything the departed one left behind.
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
+const DRAIN_TIMEOUT: Duration = Duration::from_mins(1);
 
 /// Per-`receive()` patience while draining. Short relative to [`DRAIN_TIMEOUT`] so a stalled
 /// subscription is retried rather than blocking the whole budget on one call.
