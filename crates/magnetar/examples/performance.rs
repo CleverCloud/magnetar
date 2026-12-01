@@ -527,7 +527,7 @@ async fn main() -> BenchResult<()> {
             .build()
             .await?;
         let result =
-            tokio::time::timeout(Duration::from_secs(120), workload(&client, &request)).await;
+            tokio::time::timeout(Duration::from_mins(2), workload(&client, &request)).await;
         client.close().await;
         result??
     } else {
@@ -559,7 +559,7 @@ async fn main() -> BenchResult<()> {
                         magnetar::MoonpoolEngine<moonpool_core::TokioProviders>,
                     >::from_runtime_client(runtime_client);
                     let result =
-                        tokio::time::timeout(Duration::from_secs(120), workload(&client, &request))
+                        tokio::time::timeout(Duration::from_mins(2), workload(&client, &request))
                             .await;
                     client.close().await;
                     result?

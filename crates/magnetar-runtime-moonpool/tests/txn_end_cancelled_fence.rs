@@ -35,7 +35,7 @@ fn feed(conn: &mut Connection, now: Instant, command: &pb::BaseCommand) {
 
 /// Opens one transaction the connection's transaction client tracks.
 fn open_transaction(conn: &mut Connection, now: Instant) -> TxnId {
-    let new_request = conn.new_txn(Duration::from_secs(60));
+    let new_request = conn.new_txn(Duration::from_mins(1));
     feed(
         conn,
         now,

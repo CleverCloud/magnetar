@@ -66,7 +66,7 @@ async fn e2e_close_during_a_stalled_write_ends_the_client() -> Result<(), Box<dy
     tokio::time::sleep(Duration::from_secs(1)).await;
 
     let accepted_at_close = proxy.accepted();
-    let closed = tokio::time::timeout(Duration::from_secs(60), client.close()).await;
+    let closed = tokio::time::timeout(Duration::from_mins(1), client.close()).await;
     let accepted_after_close = proxy.accepted() - accepted_at_close;
     for send in &sends {
         send.abort();

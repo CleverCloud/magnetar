@@ -12759,7 +12759,7 @@ mod conn_state_tests {
             .expect("handle");
         let txn = TxnId::new(7, 11);
 
-        let new_request = conn.new_txn(Duration::from_secs(60));
+        let new_request = conn.new_txn(Duration::from_mins(1));
         let mut encoded = BytesMut::new();
         encode_command(
             &mut encoded,
@@ -12833,7 +12833,7 @@ mod conn_state_tests {
             .expect("handle");
         let txn = TxnId::new(7, 11);
 
-        let new_request = conn.new_txn(Duration::from_secs(60));
+        let new_request = conn.new_txn(Duration::from_mins(1));
         let mut encoded = BytesMut::new();
         encode_command(
             &mut encoded,
@@ -12909,7 +12909,7 @@ mod conn_state_tests {
         conn.handle_bytes(Instant::now(), &handshake_response_bytes())
             .expect("handle");
         let txn = TxnId::new(7, 12);
-        let new_request = conn.new_txn(Duration::from_secs(60));
+        let new_request = conn.new_txn(Duration::from_mins(1));
         let end_response = |request_id: RequestId, error: Option<pb::ServerError>| {
             let mut encoded = BytesMut::new();
             encode_command(

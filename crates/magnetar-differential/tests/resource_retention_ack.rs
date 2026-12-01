@@ -28,7 +28,7 @@ fn subscription(name: &str, grouped: bool) -> SubscribeRequest {
     SubscribeRequest {
         topic: format!("persistent://public/default/retention-{name}"),
         subscription: format!("retention-{name}"),
-        ack_group_time: grouped.then_some(Duration::from_secs(60)),
+        ack_group_time: grouped.then_some(Duration::from_mins(1)),
         ..Default::default()
     }
 }
@@ -140,7 +140,7 @@ macro_rules! ack_scenario {
 async fn grouped_ack_generic_responses_do_not_retain_outcomes() {
     let broker = ScriptedBroker::bind().await.expect("broker");
     let config = ConnectionConfig {
-        keepalive_interval: Duration::from_secs(120),
+        keepalive_interval: Duration::from_mins(2),
         ..Default::default()
     };
     let tokio = TokioClient::connect(&broker.pulsar_url(), config.clone())

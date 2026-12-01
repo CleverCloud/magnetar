@@ -101,7 +101,7 @@ async fn e2e_producer_open_deadline_does_not_preempt_an_answered_reattach()
 
     // Bound the whole post-unload workload, not each send: a sequential caller has an
     // in-flight window of one, so a single parked publish blocks all of them.
-    tokio::time::timeout(Duration::from_secs(60), async {
+    tokio::time::timeout(Duration::from_mins(1), async {
         for i in 0..20 {
             let payload = format!("post-unload-{i}").into_bytes();
             producer
@@ -127,7 +127,7 @@ async fn e2e_producer_open_deadline_does_not_preempt_an_answered_reattach()
     // A real unload may answer the first re-attach `ServiceNotReady`, which holds the child
     // behind one bounded ADR-0080 backoff; require eventual re-entry rather than assuming
     // it already happened by the end of the publish loop.
-    tokio::time::timeout(Duration::from_secs(60), async {
+    tokio::time::timeout(Duration::from_mins(1), async {
         while !producer.not_ready_partitions().is_empty() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

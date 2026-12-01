@@ -370,7 +370,7 @@ fn send_outcome_after_close_and_reset(close: Close, at: CloseAt) -> Option<OpOut
     let _ = conn.rebuild_consumers();
 
     // Even with `send_timeout` configured and long elapsed, the send must resolve.
-    conn.handle_timeout(t0 + Duration::from_secs(3600));
+    conn.handle_timeout(t0 + Duration::from_hours(1));
     conn.take_outcome(PendingOpKey::Send(producer, seq))
 }
 
