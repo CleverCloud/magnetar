@@ -13,8 +13,9 @@
 //!
 //! The fix adds a new deadline to `poll_timeout` and two new dispositions to
 //! `handle_timeout`, both of which change the user-observable `EventStream`
-//! (`ProducerOpenFailedTransient` while the ADR-0080 budget allows another re-issue,
-//! `ProducerOpenFailed` once it does not), so per GUIDELINES §Cross-runtime test and
+//! (`ProducerOpenFailedTransient` by default, `ProducerOpenFailed` once the opt-in
+//! `established_reattach_limit` refuses another re-issue — issue #935), so per GUIDELINES
+//! §Cross-runtime test and
 //! CLAUDE.md invariant 9 both engines must react identically: same armed deadline, same
 //! swept request, same attempt accounting, same event, same recovery.
 
@@ -170,11 +171,17 @@ fn drain_open_events(
 
 /// Handshake, attach a producer, let the broker close it on the live socket, then let the
 /// in-place re-attach go unanswered until its deadline elapses. Capture the reaction.
-fn lock_and_run(conn: &mut Connection, t0: Instant, max_retries: Option<u32>) -> Reaction {
+fn lock_and_run(
+    conn: &mut Connection,
+    t0: Instant,
+    max_retries: Option<u32>,
+    limit: Option<u32>,
+) -> Reaction {
     conn.set_operation_retry_config(OperationRetryConfig {
         max_retries,
         ..OperationRetryConfig::default()
     });
+    conn.set_established_reattach_limit(limit);
     conn.begin_handshake().expect("handshake");
     conn.handle_bytes(t0, &handshake_response_bytes())
         .expect("Connected");
@@ -236,7 +243,7 @@ fn lock_and_run(conn: &mut Connection, t0: Instant, max_retries: Option<u32>) ->
     }
 }
 
-fn run_both(max_retries: Option<u32>) -> (Reaction, Reaction) {
+fn run_both(max_retries: Option<u32>, limit: Option<u32>) -> (Reaction, Reaction) {
     let t0 = Instant::now();
     let config = ConnectionConfig {
         operation_timeout: OPEN_TIMEOUT,
@@ -245,12 +252,12 @@ fn run_both(max_retries: Option<u32>) -> (Reaction, Reaction) {
     let tokio = {
         let shared = magnetar_runtime_tokio::ConnectionShared::new(config.clone());
         let mut conn = shared.inner.lock();
-        lock_and_run(&mut conn, t0, max_retries)
+        lock_and_run(&mut conn, t0, max_retries, limit)
     };
     let moonpool = {
         let shared = magnetar_runtime_moonpool::ConnectionShared::new(config);
         let mut conn = shared.inner.lock();
-        lock_and_run(&mut conn, t0, max_retries)
+        lock_and_run(&mut conn, t0, max_retries, limit)
     };
     (tokio, moonpool)
 }
@@ -260,7 +267,7 @@ fn run_both(max_retries: Option<u32>) -> (Reaction, Reaction) {
 /// token, and the re-issue lands at the next epoch.
 #[test]
 fn unanswered_producer_open_deadline_event_streams_agree() {
-    let (tokio_reaction, moonpool_reaction) = run_both(Some(3));
+    let (tokio_reaction, moonpool_reaction) = run_both(Some(3), None);
 
     assert_eq!(
         tokio_reaction, moonpool_reaction,
@@ -292,13 +299,23 @@ fn unanswered_producer_open_deadline_event_streams_agree() {
     );
 }
 
-/// Budget exhausted: the expiry terminalizes the slot through
-/// `fail_producer_open_with_broker_error` instead of arming a leg nobody would honour, so a
-/// parked publish resolves `Err` on the open's deadline rather than waiting out its own
-/// `send_timeout`.
+/// Issue #935: `max_retries = Some(0)` no longer bounds an ESTABLISHED producer, so by default
+/// the expiry arms the retry leg on both engines exactly like a budget-remaining one.
+#[test]
+fn unanswered_producer_open_keeps_reissuing_by_default_event_streams_agree() {
+    assert_eq!(run_both(Some(0), None), run_both(Some(3), None));
+    let (tokio_reaction, moonpool_reaction) = run_both(Some(0), None);
+    assert_eq!(tokio_reaction, moonpool_reaction);
+    assert!(tokio_reaction.slot.present && tokio_reaction.reissue_epoch == Some(2));
+}
+
+/// Limit exhausted: with the opt-in `established_reattach_limit` at `Some(0)` the expiry
+/// terminalizes the slot through the policy point instead of arming a leg nobody would
+/// honour, so a parked publish resolves `Err` on the open's deadline rather than waiting out
+/// its own `send_timeout`.
 #[test]
 fn exhausted_producer_open_budget_terminalization_event_streams_agree() {
-    let (tokio_reaction, moonpool_reaction) = run_both(Some(0));
+    let (tokio_reaction, moonpool_reaction) = run_both(None, Some(0));
 
     assert_eq!(
         tokio_reaction, moonpool_reaction,

@@ -74,3 +74,94 @@ pub enum ConsumerError {
     #[error("unknown consumer id: {0}")]
     UnknownConsumer(u64),
 }
+
+/// Why an established producer or consumer was terminally failed by the broker (issue #935,
+/// ADR-0157).
+///
+/// An established handle (one that completed at least one broker attachment) keeps
+/// re-attaching until the user closes it, mirroring the Java client's `ConnectionHandler`.
+/// It only gives up on the outcomes listed here.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalFailureKind {
+    /// The broker reported `TopicNotFound`: the topic was deleted.
+    TopicNotFound,
+    /// The broker reported `TopicTerminatedError` on a producer re-attach.
+    TopicTerminated,
+    /// The broker reported `ProducerFenced` on a producer re-attach.
+    ProducerFenced,
+    /// The opt-in `established_reattach_limit` was exhausted. The code and message carry the
+    /// last broker error.
+    ReattachLimitExceeded,
+    /// Any other terminal rejection: a non-retryable code on a bounded (scalable segment)
+    /// handle, or a direct proto-level terminalization.
+    Rejected,
+}
+
+impl TerminalFailureKind {
+    /// Classify a broker `ServerError` code for the given operation.
+    ///
+    /// `TopicNotFound` maps to [`Self::TopicNotFound`] for every operation;
+    /// `TopicTerminatedError` and `ProducerFenced` map to their own kind for a producer open.
+    /// Every other code maps to [`Self::Rejected`].
+    #[must_use]
+    pub fn from_code(operation: crate::OperationKind, code: i32) -> Self {
+        match (operation, crate::pb::ServerError::try_from(code)) {
+            (_, Ok(crate::pb::ServerError::TopicNotFound)) => Self::TopicNotFound,
+            (
+                crate::OperationKind::ProducerOpen,
+                Ok(crate::pb::ServerError::TopicTerminatedError),
+            ) => Self::TopicTerminated,
+            (crate::OperationKind::ProducerOpen, Ok(crate::pb::ServerError::ProducerFenced)) => {
+                Self::ProducerFenced
+            }
+            _ => Self::Rejected,
+        }
+    }
+}
+
+/// Typed terminal failure of one producer or consumer handle (issue #935, ADR-0157).
+///
+/// Carries the broker's exact code and message so callers can tell a deleted topic from a
+/// terminated one or a fenced producer.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{kind:?} (code {code}): {message}")]
+pub struct TerminalFailure {
+    /// Classified reason.
+    pub kind: TerminalFailureKind,
+    /// Pulsar wire-protocol `ServerError` code (or `-1` for a synthetic open timeout).
+    pub code: i32,
+    /// Broker-provided diagnostic.
+    pub message: String,
+}
+
+impl TerminalFailure {
+    /// Build a terminal failure.
+    #[must_use]
+    pub fn new(kind: TerminalFailureKind, code: i32, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// `true` when the topic was terminated.
+    #[must_use]
+    pub fn is_topic_terminated(&self) -> bool {
+        self.kind == TerminalFailureKind::TopicTerminated
+    }
+
+    /// `true` when the producer was fenced.
+    #[must_use]
+    pub fn is_fenced(&self) -> bool {
+        self.kind == TerminalFailureKind::ProducerFenced
+    }
+
+    /// `true` when the topic no longer exists.
+    #[must_use]
+    pub fn is_topic_not_found(&self) -> bool {
+        self.kind == TerminalFailureKind::TopicNotFound
+    }
+}

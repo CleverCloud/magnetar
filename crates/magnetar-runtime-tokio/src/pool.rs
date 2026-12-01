@@ -72,6 +72,9 @@ pub(crate) struct ConnectionFactory {
     /// `ConnectionConfig` field, preserving source compatibility for
     /// downstream exhaustive config literals.
     pub(crate) operation_retry: Arc<Mutex<magnetar_proto::OperationRetryConfig>>,
+    /// Opt-in bound on established re-attach attempts (issue #935, ADR-0157). Rides the
+    /// factory like `operation_retry`, so every pool entry inherits the client's setting.
+    pub(crate) established_reattach_limit: Arc<Mutex<Option<u32>>>,
     /// The client-wide publish memory budget (issue #867, ADR-0111). Every
     /// pool entry — proxy entry, `connections_per_broker` sibling or
     /// replacement — draws on this one controller, the one the bootstrap
@@ -220,6 +223,10 @@ impl ProxyConnectionPool {
 
     pub(crate) fn set_operation_retry_config(&self, config: magnetar_proto::OperationRetryConfig) {
         *self.factory.operation_retry.lock() = config;
+    }
+
+    pub(crate) fn set_established_reattach_limit(&self, limit: Option<u32>) {
+        *self.factory.established_reattach_limit.lock() = limit;
     }
 
     /// Snapshot of the currently-tracked `(logical, physical, index)` triples —
@@ -388,6 +395,8 @@ impl ProxyConnectionPool {
             .inner
             .lock()
             .set_operation_retry_config(self.factory.operation_retry.lock().clone());
+        let limit = *self.factory.established_reattach_limit.lock();
+        shared.inner.lock().set_established_reattach_limit(limit);
 
         // Kick off the CONNECT frame before the driver starts reading, so the
         // driver's first poll has something to flush.
@@ -553,6 +562,7 @@ mod tests {
                 ..ConnectionConfig::default()
             },
             operation_retry: Arc::new(Mutex::new(magnetar_proto::OperationRetryConfig::default())),
+            established_reattach_limit: Arc::new(Mutex::new(None)),
             memory_limit: magnetar_proto::MemoryLimitController::from_config(
                 &ConnectionConfig::default(),
             ),

@@ -298,37 +298,26 @@ fn same_broker_close_resubscribe_event_streams_agree() {
     );
 }
 
+/// Issue #935 (ADR-0157): an assigned broker URL on the close — the Extensible-Load-Manager
+/// shape of a plain unload, and PIP-188's — no longer leaves an ESTABLISHED consumer detached
+/// behind a `ConsumerClosedByBroker` event no driver reads. It re-subscribes in place exactly
+/// like `url = None`, orphan sweep included, identically on both engines; a rejection there
+/// feeds the established re-attach policy.
 #[test]
-fn topic_migration_close_event_streams_agree() {
-    // PIP-188 migration (`url = Some`): the supervised reconnect path owns the
-    // re-attach on the new URL, so the proto layer MUST surface
-    // `ConsumerClosedByBroker` and MUST NOT re-subscribe in place — identically
-    // on both engines.
+fn assigned_url_close_resubscribes_established_consumer_event_streams_agree() {
     let (tokio_reaction, moonpool_reaction) = run_both(Some("pulsar://new-broker:6650".to_owned()));
 
     assert_eq!(
         tokio_reaction, moonpool_reaction,
-        "tokio and moonpool diverged on the topic-migration (url=Some) close"
+        "tokio and moonpool diverged on the assigned-url close"
     );
-    assert!(
-        tokio_reaction.saw_close_event,
-        "migration close must surface ConsumerClosedByBroker"
-    );
-    assert!(
-        !tokio_reaction.resubscribed,
-        "migration close must NOT re-subscribe in place"
-    );
-    // Issue #346: the same-broker orphan sweep is scoped to the
-    // `url = None` branch only (a generic all-kinds request deadline belongs
-    // to #343's owner) — the PIP-188 migration branch must leave the
-    // pre-close ack pending here, identically on both engines. The
-    // `ack_response_timeout` backstop (not this sweep) is what eventually
-    // reaps it.
+    let (same_broker, _) = run_both(None);
     assert_eq!(
-        tokio_reaction.ack_outcome_after_close, None,
-        "migration close must NOT synchronously resolve the pre-close ack — only the \
-         same-broker sweep does that"
+        tokio_reaction, same_broker,
+        "an assigned-url close re-subscribes an established consumer exactly like url=None"
     );
+    assert!(!tokio_reaction.saw_close_event);
+    assert!(tokio_reaction.resubscribed);
 }
 
 /// The refusal side of the in-place re-attach: a same-broker

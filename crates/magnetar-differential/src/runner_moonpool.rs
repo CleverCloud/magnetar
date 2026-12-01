@@ -983,6 +983,10 @@ fn classify(err: &ClientError) -> String {
         ClientError::Engine(_) => "engine".to_owned(),
         ClientError::Broker { code, .. } => format!("broker:{code}"),
         ClientError::Closed => "closed".to_owned(),
+        // Issue #935: a broker-terminal handle — kind and code are the comparable part.
+        ClientError::Terminated(failure) => {
+            format!("terminated:{:?}:{}", failure.kind, failure.code)
+        }
         ClientError::EndOfTopic => "end-of-topic".to_owned(),
         ClientError::Other(message) if message.contains("exceeded operation_timeout") => {
             "timeout".to_owned()
@@ -1023,6 +1027,16 @@ fn classify(err: &ClientError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifies_typed_terminal_failure() {
+        let error = ClientError::Terminated(magnetar_proto::TerminalFailure::new(
+            magnetar_proto::TerminalFailureKind::TopicTerminated,
+            magnetar_proto::pb::ServerError::TopicTerminatedError as i32,
+            "topic terminated",
+        ));
+        assert_eq!(classify(&error), "terminated:TopicTerminated:15");
+    }
 
     #[test]
     fn classifies_operation_timeout() {

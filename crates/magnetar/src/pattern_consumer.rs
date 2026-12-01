@@ -359,9 +359,14 @@ impl<C: ConsumerApi + Clone> PatternConsumer<C> {
     /// connection lost for good) resolves `Err` at once and forever, so it leaves the sweep and
     /// the wait goes on over the remaining topics. Messages still queued on such a child are
     /// delivered first. The failure is therefore invisible to this call as long as one topic
-    /// is live; poll [`PatternConsumer::is_connected`] to observe it. The terminal child stays
-    /// in the set, unserved, until the broker removes its topic ([`PatternConsumer::update`]
-    /// applies only the broker's topic-list deltas and does not re-create it).
+    /// is live; read [`PatternConsumer::child_states`] to observe it.
+    /// [`PatternConsumer::is_connected`] cannot: it is connection-level, and a child the broker
+    /// terminally failed (issue #935) sits on a live connection. A bundle unload no longer
+    /// makes a child terminal — it re-subscribes until the broker answers — so a terminal
+    /// child means its topic was deleted, which the broker's topic-list delta then removes, or
+    /// that an opt-in `established_reattach_limit` was exhausted. Until such a delta, the
+    /// terminal child stays in the set, unserved: [`PatternConsumer::update`] applies only the
+    /// broker's topic-list deltas and does not re-create it.
     ///
     /// # Errors
     ///
@@ -369,7 +374,8 @@ impl<C: ConsumerApi + Clone> PatternConsumer<C> {
     /// message (a decrypt or decompress failure under the default
     /// `CryptoFailureAction::Fail`) while it stays open returns that error, naming its topic;
     /// the next call can succeed. Returns an error once every child of the snapshot is
-    /// terminal, naming the last one.
+    /// terminal, naming the last one — [`PulsarError::Terminated`] when the broker terminally
+    /// failed that child (issue #935).
     pub async fn receive(&self) -> Result<PatternMessage, PulsarError> {
         // Snapshot the consumer set under the lock, then release before awaiting — holding the
         // mutex across an await would serialise receive against update.
@@ -381,11 +387,12 @@ impl<C: ConsumerApi + Clone> PatternConsumer<C> {
         }
         if snapshot.len() == 1 {
             let nc = &snapshot[0];
-            let msg = nc
-                .consumer
-                .receive()
-                .await
-                .map_err(|e| PulsarError::Other(format!("receive: {}: {e}", nc.topic)))?;
+            let msg = nc.consumer.receive().await.map_err(|e| {
+                crate::engine::consumer_receive_error(
+                    &nc.consumer,
+                    format!("receive: {}: {e}", nc.topic),
+                )
+            })?;
             return Ok(PatternMessage {
                 topic: nc.topic.clone(),
                 message: msg,
@@ -442,10 +449,13 @@ impl<C: ConsumerApi + Clone> PatternConsumer<C> {
             }
             terminal[original_idx] = true;
             if terminal.iter().all(|&done| done) {
-                return Err(PulsarError::Other(format!(
-                    "receive: every matched topic is terminal, last error on {}: {err}",
-                    nc.topic
-                )));
+                return Err(crate::engine::consumer_receive_error(
+                    &nc.consumer,
+                    format!(
+                        "receive: every matched topic is terminal, last error on {}: {err}",
+                        nc.topic
+                    ),
+                ));
             }
         }
     }
@@ -543,10 +553,25 @@ impl<C: ConsumerApi + Clone> PatternConsumer<C> {
     }
 
     /// `true` while every child consumer reports the underlying connection is up.
+    /// Connection-level, like each child's `is_connected`; read [`Self::child_states`] for the
+    /// per-child lifecycle.
     #[must_use]
     pub fn is_connected(&self) -> bool {
         let guard = self.inner.consumers.lock();
         !guard.is_empty() && guard.iter().all(|c| c.consumer.is_connected())
+    }
+
+    /// `(topic, state)` of every child consumer, in the order of [`Self::topics`]
+    /// (issue #935): which children are attached, re-subscribing after a bundle unload,
+    /// terminally failed by the broker, or closed.
+    #[must_use]
+    pub fn child_states(&self) -> Vec<(String, crate::HandleState)> {
+        self.inner
+            .consumers
+            .lock()
+            .iter()
+            .map(|nc| (nc.topic.clone(), nc.consumer.state()))
+            .collect()
     }
 
     /// `true` once every child consumer is closed.

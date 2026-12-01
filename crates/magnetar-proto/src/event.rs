@@ -43,6 +43,11 @@ pub enum DriverRetry {
         code: i32,
         /// Broker-provided diagnostic.
         message: String,
+        /// Consecutive failed re-attach attempts, this one included (issue #935).
+        attempts: u32,
+        /// Whether the driver should log this failure at WARN rather than DEBUG: the first
+        /// failure, every power-of-two attempt, and every change of broker code.
+        log_escalate: bool,
     },
     /// Retry an established consumer attachment.
     Consumer {
@@ -54,6 +59,11 @@ pub enum DriverRetry {
         code: i32,
         /// Broker-provided diagnostic.
         message: String,
+        /// Consecutive failed re-attach attempts, this one included (issue #935).
+        attempts: u32,
+        /// Whether the driver should log this failure at WARN rather than DEBUG: the first
+        /// failure, every power-of-two attempt, and every change of broker code.
+        log_escalate: bool,
     },
 }
 

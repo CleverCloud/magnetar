@@ -242,6 +242,39 @@ impl ConsumerSlot {
             state: parking_lot::Mutex::new(state),
         })
     }
+
+    /// The typed terminal failure recorded when the broker terminally rejected this
+    /// consumer's re-subscribe (issue #935), or `None`. Per-slot read.
+    #[must_use]
+    pub fn terminal_failure(&self) -> Option<crate::error::TerminalFailure> {
+        self.state.lock().terminal_detail.clone()
+    }
+
+    /// Lifecycle state of this consumer (issue #935). Per-slot read.
+    ///
+    /// `Ready` once the consumer is attached with no re-subscribe in flight; `Reattaching`
+    /// while a subscribe is outstanding or failing.
+    #[must_use]
+    pub fn handle_state(&self) -> crate::HandleState {
+        let state = self.state.lock();
+        if let Some(failure) = &state.terminal_detail {
+            return crate::HandleState::Terminated(failure.clone());
+        }
+        if state.closed {
+            return crate::HandleState::Closed;
+        }
+        let attached = state.has_ever_attached
+            && state.transient_subscribe_attempts == 0
+            && state.subscribe_waiter_request.is_none()
+            && !state.flow_on_subscribe_ack;
+        if attached {
+            return crate::HandleState::Ready;
+        }
+        crate::HandleState::Reattaching {
+            attempts: state.transient_subscribe_attempts,
+            last_error: state.last_subscribe_error.clone(),
+        }
+    }
 }
 
 /// The state [`ConsumerState::begin_seek`] sets aside so a seek the broker rejects can be
@@ -654,15 +687,16 @@ pub struct ConsumerState {
     /// Provisional retries belong to the routing-aware client operation;
     /// established-handle retries remain connection-local reattachment.
     pub(crate) has_ever_attached: bool,
-    /// Number of consecutive retryable `CommandSubscribe` rejections
-    /// returned for this consumer since the last success. Bumped by the
-    /// [`crate::Connection`] error handler on each transient subscribe
-    /// failure; reset to `0` when the re-subscribe is acked. The runtime
+    /// Number of consecutive failed re-subscribe attempts (broker rejections and retry-leg
+    /// lookup failures) for this consumer since the last success. Reset to `0` when the
+    /// re-subscribe is acked; it survives a connection `reset()`, so the backoff keeps
+    /// escalating across a supervised reconnect. The runtime
     /// drivers read it via
     /// [`crate::Connection::consumer_transient_subscribe_attempts`] to size
-    /// their exponential-backoff sleep before the next lookup + retry, and the
-    /// proto layer installs a terminal failure once it crosses
-    /// [`crate::OperationRetryConfig::max_retries`] (issue #302 / ADR-0080).
+    /// their exponential-backoff sleep before the next lookup + retry. For an ESTABLISHED
+    /// consumer it is only a backoff input, a diagnostic, and the input to the optional
+    /// `established_reattach_limit` (issue #935, ADR-0157); a scalable segment child is still
+    /// bounded by [`crate::OperationRetryConfig::max_retries`] (issue #302 / ADR-0080).
     pub transient_subscribe_attempts: u32,
     /// Last retryable broker rejection observed while this consumer is
     /// subscribing. Runtime deadlines surface it instead of replacing useful
@@ -679,6 +713,12 @@ pub struct ConsumerState {
     /// supervisor is still reconnecting (issue #299 — a recoverable `Failed`
     /// window must NOT surface `Closed`).
     pub terminal_failure: Option<String>,
+    /// Typed form of [`Self::terminal_failure`] (issue #935). Set under the slot lock
+    /// together with it.
+    pub(crate) terminal_detail: Option<crate::error::TerminalFailure>,
+    /// One-shot: the next retry leg sleeps zero (a broker close carried an assigned broker
+    /// URL, Java's immediate reconnect). Cleared when read and on re-subscribe success.
+    pub(crate) reattach_immediately: bool,
     /// Stable user-waiter token, initialized from the first subscribe request
     /// id and preserved while rebuild/retry replaces the active wire request.
     pub(crate) subscribe_waiter_id: Option<RequestId>,
@@ -1365,6 +1405,8 @@ impl ConsumerState {
             transient_subscribe_attempts: 0,
             last_subscribe_error: None,
             terminal_failure: None,
+            terminal_detail: None,
+            reattach_immediately: false,
             subscribe_waiter_id: None,
             subscribe_waiter_request: None,
             subscribe_waiter_completed: false,

@@ -4502,6 +4502,7 @@ mod tests {
             addr: "allowed.example:6650".to_owned(),
             bootstrap_config: config,
             operation_retry: Arc::new(Mutex::new(magnetar_proto::OperationRetryConfig::default())),
+            established_reattach_limit: Arc::new(Mutex::new(None)),
             memory_limit: bootstrap.memory_limit.clone(),
             providers: moonpool_core::TokioProviders::new(),
             tls_config: None,
@@ -10639,6 +10640,7 @@ mod tests {
                 ..Default::default()
             },
             operation_retry: Arc::new(Mutex::new(magnetar_proto::OperationRetryConfig::default())),
+            established_reattach_limit: Arc::new(Mutex::new(None)),
             memory_limit: bootstrap.memory_limit.clone(),
             providers: moonpool_core::TokioProviders::new(),
             tls_config: Some(tls_config),

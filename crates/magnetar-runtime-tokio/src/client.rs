@@ -450,6 +450,7 @@ impl Client {
             tls_config: tls_config.clone(),
             bootstrap_config,
             operation_retry: Arc::new(Mutex::new(magnetar_proto::OperationRetryConfig::default())),
+            established_reattach_limit: Arc::new(Mutex::new(None)),
             // ADR-0111: every pooled connection shares the bootstrap's budget.
             memory_limit: shared.memory_limit.clone(),
             auth_provider,
@@ -516,6 +517,26 @@ impl Client {
             .set_operation_retry_config(config.clone());
         if let Some(pool) = &self.pool {
             pool.set_operation_retry_config(config);
+        }
+        self
+    }
+
+    /// Bound the consecutive failed re-attach attempts of every ESTABLISHED producer and
+    /// consumer on the bootstrap and every future pooled connection (issue #935, ADR-0157).
+    ///
+    /// `None` (the default) keeps an established handle re-attaching until it is closed,
+    /// mirroring the Java client; only a deleted or terminated topic, or a fenced producer,
+    /// ends it. `Some(n)` fails it with
+    /// [`magnetar_proto::TerminalFailureKind::ReattachLimitExceeded`] on failure `n + 1`.
+    /// [`Self::with_operation_retry`]'s `max_retries` no longer bounds established handles.
+    #[must_use]
+    pub fn with_established_reattach_limit(self, limit: Option<u32>) -> Self {
+        self.shared
+            .inner
+            .lock()
+            .set_established_reattach_limit(limit);
+        if let Some(pool) = &self.pool {
+            pool.set_established_reattach_limit(limit);
         }
         self
     }

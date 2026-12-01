@@ -51,8 +51,9 @@ pub use magnetar_proto::conn::{ConnectionConfig, OpOutcome};
 // Re-export the most commonly used protocol types at the top level so users
 // don't have to remember which crate they live in.
 pub use magnetar_proto::{
-    AuthProvider, Backoff, ConnectionEvent, ConsumerHandle, MessageId, OperationRetryConfig,
-    ProducerHandle, ProtocolError, RequestId, SequenceId, SupervisorConfig,
+    AuthProvider, Backoff, ConnectionEvent, ConsumerHandle, HandleState, MessageId,
+    OperationRetryConfig, ProducerHandle, ProtocolError, RequestId, SequenceId, SupervisorConfig,
+    TerminalFailure, TerminalFailureKind,
 };
 #[cfg(feature = "moonpool")]
 pub use magnetar_runtime_moonpool as runtime_moonpool;

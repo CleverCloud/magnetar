@@ -132,6 +132,12 @@ pub enum ClientError {
     #[error(transparent)]
     ScalableRoute(#[from] crate::ScalableRouteError),
 
+    /// The broker terminally failed this producer or consumer (issue #935, ADR-0157): the
+    /// topic was deleted or terminated, the producer was fenced, or the opt-in
+    /// `established_reattach_limit` was exhausted. The handle will not recover; recreate it.
+    #[error("handle terminated by broker: {0}")]
+    Terminated(magnetar_proto::TerminalFailure),
+
     /// Catch-all for engine-internal misconfiguration.
     #[error("other: {0}")]
     Other(String),

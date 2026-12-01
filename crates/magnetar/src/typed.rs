@@ -107,7 +107,7 @@ impl<S: Schema, P: crate::ProducerApi> TypedProducer<S, P> {
         }
         let id = crate::ProducerApi::send(&self.inner, msg)
             .await
-            .map_err(|err| PulsarError::Other(format!("send: {err}")))?;
+            .map_err(|err| crate::engine::producer_send_error(&self.inner, &err))?;
         Ok(id)
     }
 
@@ -165,10 +165,23 @@ impl<S: Schema, P: crate::ProducerApi> TypedProducer<S, P> {
         crate::ProducerApi::is_ready(&self.inner)
     }
 
-    /// `true` once [`Self::close`] has been called.
+    /// `true` once the producer is closed — by [`Self::close`] or because the broker
+    /// terminally failed it ([`Self::terminal_failure`]).
     #[must_use]
     pub fn is_closed(&self) -> bool {
         crate::ProducerApi::is_closed(&self.inner)
+    }
+
+    /// The typed reason the broker terminally failed this producer (issue #935), or `None`.
+    #[must_use]
+    pub fn terminal_failure(&self) -> Option<crate::TerminalFailure> {
+        crate::ProducerApi::terminal_failure(&self.inner)
+    }
+
+    /// Lifecycle state of this producer (issue #935).
+    #[must_use]
+    pub fn state(&self) -> crate::HandleState {
+        crate::ProducerApi::state(&self.inner)
     }
 
     /// Cumulative producer counters snapshot. Mirrors Java `Producer#getStats`.
@@ -335,7 +348,7 @@ impl<S: Schema> TypedMessageBuilder<'_, S> {
             .inner
             .send(with_payload.into())
             .await
-            .map_err(PulsarError::Client)?;
+            .map_err(PulsarError::from_client)?;
         Ok(id)
     }
 }

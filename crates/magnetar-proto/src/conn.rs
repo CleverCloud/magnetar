@@ -190,6 +190,10 @@ pub struct Connection {
     /// `ConnectionConfig` struct so adding the feature does not break
     /// downstream exhaustive config literals.
     operation_retry: crate::OperationRetryConfig,
+    /// Opt-in bound on consecutive failed re-attach attempts of an ESTABLISHED producer or
+    /// consumer (issue #935, ADR-0157). `None` (the default) re-attaches until the user
+    /// closes the handle, mirroring the Java client.
+    established_reattach_limit: Option<u32>,
     /// Terminal driver-exit latch. Set before the final pending-operation
     /// sweep so later admissions cannot enter behind that sweep.
     terminal_admission_reason: Option<String>,
@@ -436,6 +440,10 @@ impl core::fmt::Debug for Connection {
 /// Runtime decisions read the connection's installed
 /// [`crate::OperationRetryConfig`]; callers can override the count through
 /// [`crate::OperationRetryConfig::max_retries`].
+///
+/// It bounds provisional create/subscribe, lookups, partition metadata and segment-child
+/// reattach; established handles are bounded only by `established_reattach_limit`
+/// ([`Connection::set_established_reattach_limit`], issue #935, ADR-0157).
 pub const MAX_TRANSIENT_OPEN_RETRIES: u32 = 8;
 
 /// Hard cap on abandoned producer opens remembered for the issue #406
@@ -731,6 +739,7 @@ impl Connection {
         Self {
             config,
             operation_retry: crate::OperationRetryConfig::default(),
+            established_reattach_limit: None,
             terminal_admission_reason: None,
             state: HandshakeState::Uninitialized,
             broker_max_message_size: None,
@@ -961,6 +970,26 @@ impl Connection {
     /// Replace the broker-operation retry policy.
     pub fn set_operation_retry_config(&mut self, config: crate::OperationRetryConfig) {
         self.operation_retry = config;
+    }
+
+    /// Opt-in bound on consecutive failed re-attach attempts of an established producer or
+    /// consumer (issue #935, ADR-0157).
+    #[must_use]
+    pub fn established_reattach_limit(&self) -> Option<u32> {
+        self.established_reattach_limit
+    }
+
+    /// Bound the consecutive failed re-attach attempts of an ESTABLISHED producer or
+    /// consumer (issue #935, ADR-0157).
+    ///
+    /// `None` (the default) keeps re-attaching until the user closes the handle or the
+    /// broker reports a Java-terminal outcome (`TopicNotFound`, and for a producer
+    /// `TopicTerminatedError` / `ProducerFenced`). `Some(n)` terminalizes the handle with
+    /// [`crate::TerminalFailureKind::ReattachLimitExceeded`] on failure `n + 1`. Scalable
+    /// segment children keep the [`crate::OperationRetryConfig::max_retries`] bound either
+    /// way.
+    pub fn set_established_reattach_limit(&mut self, limit: Option<u32>) {
+        self.established_reattach_limit = limit;
     }
 
     /// Total deadline applied by runtime engines to one logical setup operation.
@@ -1722,10 +1751,43 @@ impl Connection {
         code: i32,
         reason: &str,
     ) {
+        self.fail_producer_with_terminal_failure(
+            handle,
+            crate::error::TerminalFailure::new(
+                crate::error::TerminalFailureKind::from_code(
+                    crate::OperationKind::ProducerOpen,
+                    code,
+                ),
+                code,
+                reason,
+            ),
+        );
+    }
+
+    /// Terminalize one producer with a typed [`crate::TerminalFailure`] (issue #935).
+    ///
+    /// The failure is recorded on the slot under its lock BEFORE `closed` flips, so a
+    /// runtime that observes the closed slot always finds the typed cause through
+    /// [`crate::ProducerSlot::terminal_failure`]. Every pending send is then drained and
+    /// resolved with [`OpOutcome::Terminal`], the slot is removed from the connection (so a
+    /// reconnect rebuild never re-attaches it), and a [`ConnectionEvent::ProducerOpenFailed`]
+    /// carrying the broker code and message is pushed for proto-level readers.
+    ///
+    /// Lock-ordering (ADR-0038): the global mutex is held by the `&mut self` receiver; the
+    /// per-slot mutex is taken below it and dropped before any waker fires.
+    pub fn fail_producer_with_terminal_failure(
+        &mut self,
+        handle: ProducerHandle,
+        failure: crate::error::TerminalFailure,
+    ) {
+        let reason = failure.message.clone();
+        let code = failure.code;
+        let reason = reason.as_str();
         // Drain + terminalize every pending send under the per-slot lock,
         // flip `closed` in the same scope, then wake outside the lock.
         let drained = self.producers.get(&handle).map(|slot| {
             let mut slot_state = slot.state.lock();
+            slot_state.terminal_detail = Some(failure);
             slot_state.closed = true;
             slot.set_broker_ready(&mut slot_state, false, false);
             slot_state.drain_pending_sends()
@@ -1796,6 +1858,31 @@ impl Connection {
         code: i32,
         reason: &str,
     ) {
+        self.fail_consumer_with_terminal_failure(
+            handle,
+            crate::error::TerminalFailure::new(
+                crate::error::TerminalFailureKind::from_code(crate::OperationKind::Subscribe, code),
+                code,
+                reason,
+            ),
+        );
+    }
+
+    /// Terminalize one consumer with a typed [`crate::TerminalFailure`] (issue #935).
+    ///
+    /// The consumer twin of [`Self::fail_producer_with_terminal_failure`]: the typed failure
+    /// and the legacy [`crate::consumer::ConsumerState::terminal_failure`] string are set
+    /// together under the slot lock, parked `receive()` / `next_active_change()` wakers are
+    /// woken after it is dropped, and the slot itself is retained so a parked future can read
+    /// the failure on re-poll.
+    pub fn fail_consumer_with_terminal_failure(
+        &mut self,
+        handle: ConsumerHandle,
+        failure: crate::error::TerminalFailure,
+    ) {
+        let code = failure.code;
+        let reason = failure.message.clone();
+        let reason = reason.as_str();
         // Set the terminal marker + drain the parked receive wakers under the
         // slot lock, then wake them outside it. Issue #348: also drain the
         // active-change wakers in the same pass — a parked
@@ -1806,6 +1893,7 @@ impl Connection {
                 Some(slot) => {
                     let mut c = slot.state.lock();
                     c.terminal_failure = Some(reason.to_owned());
+                    c.terminal_detail = Some(failure);
                     c.granted_permits = 0;
                     c.permit_balance = 0;
                     c.manual_flow_permits = 0;
@@ -1835,6 +1923,220 @@ impl Connection {
         self.driver_retries.retain(|retry| {
             !matches!(retry, crate::DriverRetry::Consumer { handle: event_handle, .. } if *event_handle == handle)
         });
+    }
+
+    /// The single policy point for a failed re-attach of an ESTABLISHED producer or consumer
+    /// (issue #935, ADR-0157).
+    ///
+    /// Under the slot lock it closes the producer drain gate, records the error as the
+    /// handle's last re-attach error, and bumps its failure counter. It then decides:
+    ///
+    /// 1. A Java-terminal code ([`crate::established_reattach_is_terminal`]) terminalizes the
+    ///    handle with the matching [`crate::TerminalFailureKind`].
+    /// 2. Otherwise, with [`Self::set_established_reattach_limit`] set to `Some(n)`, failure `n +
+    ///    1` terminalizes it with [`crate::TerminalFailureKind::ReattachLimitExceeded`].
+    /// 3. Otherwise it retries: an `OpenError` / `OpenTimeout` arms the driver's retry leg (a
+    ///    [`crate::DriverRetry`] plus the `*FailedTransient` event); a `Lookup` failure pushes
+    ///    nothing because the leg reporting it loops on its own. Either way the returned
+    ///    [`ReattachDecision::Retry`] carries the attempt count and the WARN-escalation flag.
+    ///
+    /// A scalable segment child (`segment://`) keeps the bounded ADR-0080 policy instead:
+    /// only retryable codes are retried, and only up to
+    /// [`crate::OperationRetryConfig::max_retries`].
+    ///
+    /// The caller owns the currency check: `failed_request_id` must still own the handle's
+    /// active open / subscribe generation.
+    ///
+    /// Lock-ordering (ADR-0038): the global mutex is held by the `&mut self` receiver; each
+    /// per-slot mutex is taken below it in one scoped acquisition and dropped before any
+    /// waker fires.
+    pub fn note_established_failure(
+        &mut self,
+        target: ReattachTarget,
+        failed_request_id: RequestId,
+        code: i32,
+        message: &str,
+        source: ReattachFailureSource,
+    ) -> ReattachDecision {
+        let recorded = match target {
+            ReattachTarget::Producer(handle) => self.producers.get(&handle).map(|slot| {
+                let mut producer = slot.state.lock();
+                slot.set_broker_ready(&mut producer, false, false);
+                let previous = producer.last_open_error.replace((code, message.to_owned()));
+                producer.transient_open_attempts =
+                    producer.transient_open_attempts.saturating_add(1);
+                let segment = crate::is_segment_topic(&slot.identity.topic);
+                (
+                    producer.transient_open_attempts,
+                    previous.map(|e| e.0),
+                    segment,
+                )
+            }),
+            ReattachTarget::Consumer(handle) => self.consumers.get(&handle).map(|slot| {
+                let mut consumer = slot.state.lock();
+                let previous = consumer
+                    .last_subscribe_error
+                    .replace((code, message.to_owned()));
+                consumer.transient_subscribe_attempts =
+                    consumer.transient_subscribe_attempts.saturating_add(1);
+                let segment = crate::is_segment_topic(&slot.identity.topic);
+                (
+                    consumer.transient_subscribe_attempts,
+                    previous.map(|e| e.0),
+                    segment,
+                )
+            }),
+        };
+        // A slot that is already gone keeps the pre-#935 disposition: an exhausted bounded
+        // budget, which terminalizes (pushing only the terminal event).
+        let (attempts, previous_code, segment) = recorded.unwrap_or((u32::MAX, None, true));
+        let operation = match (target, source) {
+            (_, ReattachFailureSource::Lookup) => crate::OperationKind::Lookup,
+            (ReattachTarget::Producer(_), _) => crate::OperationKind::ProducerOpen,
+            (ReattachTarget::Consumer(_), _) => crate::OperationKind::Subscribe,
+        };
+        let terminal_kind = if segment {
+            let retryable = source == ReattachFailureSource::OpenTimeout
+                || crate::is_retryable_broker_error(operation, code);
+            if !retryable {
+                Some(crate::TerminalFailureKind::from_code(operation, code))
+            } else if self.operation_retry.should_retry_after_failure(attempts) {
+                None
+            } else {
+                Some(crate::TerminalFailureKind::ReattachLimitExceeded)
+            }
+        } else if crate::established_reattach_is_terminal(operation, code) {
+            Some(crate::TerminalFailureKind::from_code(operation, code))
+        } else if self
+            .established_reattach_limit
+            .is_some_and(|limit| attempts > limit)
+        {
+            Some(crate::TerminalFailureKind::ReattachLimitExceeded)
+        } else {
+            None
+        };
+        if let Some(kind) = terminal_kind {
+            let failure = crate::TerminalFailure::new(kind, code, message);
+            tracing::warn!(
+                target: "magnetar_proto::conn",
+                handle = ?target,
+                kind = ?kind,
+                code,
+                attempts,
+                "established handle terminally failed"
+            );
+            match target {
+                ReattachTarget::Producer(handle) => {
+                    self.fail_producer_with_terminal_failure(handle, failure.clone());
+                }
+                ReattachTarget::Consumer(handle) => {
+                    self.fail_consumer_with_terminal_failure(handle, failure.clone());
+                }
+            }
+            return ReattachDecision::Terminal(failure);
+        }
+        let log_escalate =
+            attempts == 1 || attempts.is_power_of_two() || previous_code != Some(code);
+        if source == ReattachFailureSource::Lookup {
+            return ReattachDecision::Retry {
+                attempts,
+                log_escalate,
+            };
+        }
+        match target {
+            ReattachTarget::Producer(handle) => {
+                self.driver_retries.push_back(crate::DriverRetry::Producer {
+                    handle,
+                    failed_request_id,
+                    code,
+                    message: message.to_owned(),
+                    attempts,
+                    log_escalate,
+                });
+                self.events
+                    .push_back(ConnectionEvent::ProducerOpenFailedTransient {
+                        handle,
+                        code,
+                        message: message.to_owned(),
+                    });
+            }
+            ReattachTarget::Consumer(handle) => {
+                self.events
+                    .push_back(ConnectionEvent::SubscribeFailedTransient {
+                        handle,
+                        code,
+                        message: message.to_owned(),
+                    });
+                self.driver_retries.push_back(crate::DriverRetry::Consumer {
+                    handle,
+                    failed_request_id,
+                    code,
+                    message: message.to_owned(),
+                    attempts,
+                    log_escalate,
+                });
+            }
+        }
+        ReattachDecision::Retry {
+            attempts,
+            log_escalate,
+        }
+    }
+
+    /// Delay before the next retry leg of an established handle (issue #935, ADR-0157).
+    ///
+    /// Zero once after a broker close that carried an assigned broker URL (the one-shot
+    /// `reattach_immediately` flag, cleared here); otherwise
+    /// [`crate::OperationRetryConfig::delay_for_reattach`] over the handle's failure counter,
+    /// jitter-seeded by its id. A scalable segment child keeps the unseeded
+    /// [`crate::OperationRetryConfig::delay_after_failure`] schedule.
+    ///
+    /// Lock-ordering (ADR-0038): the per-slot mutex is taken below the caller's global one.
+    pub fn reattach_delay(&mut self, target: ReattachTarget) -> Duration {
+        let (attempts, immediate, segment, seed) = match target {
+            ReattachTarget::Producer(handle) => self.producers.get(&handle).map(|slot| {
+                let mut producer = slot.state.lock();
+                let immediate = core::mem::take(&mut producer.reattach_immediately);
+                let segment = crate::is_segment_topic(&slot.identity.topic);
+                (
+                    producer.transient_open_attempts,
+                    immediate,
+                    segment,
+                    handle.0,
+                )
+            }),
+            ReattachTarget::Consumer(handle) => self.consumers.get(&handle).map(|slot| {
+                let mut consumer = slot.state.lock();
+                let immediate = core::mem::take(&mut consumer.reattach_immediately);
+                let segment = crate::is_segment_topic(&slot.identity.topic);
+                (
+                    consumer.transient_subscribe_attempts,
+                    immediate,
+                    segment,
+                    handle.0,
+                )
+            }),
+        }
+        .unwrap_or((0, false, true, 0));
+        if segment {
+            self.operation_retry.delay_after_failure(attempts)
+        } else if immediate {
+            Duration::ZERO
+        } else {
+            self.operation_retry.delay_for_reattach(attempts, seed)
+        }
+    }
+
+    /// The typed terminal failure of a consumer handle (issue #935), or `None` when it is
+    /// unknown or not terminally failed. Per-slot read below the global mutex.
+    #[must_use]
+    pub fn consumer_terminal_failure(
+        &self,
+        handle: ConsumerHandle,
+    ) -> Option<crate::TerminalFailure> {
+        self.consumers
+            .get(&handle)
+            .and_then(|slot| slot.state.lock().terminal_detail.clone())
     }
 
     /// `true` only when the connection is GENUINELY terminal for *every* handle
@@ -2029,6 +2331,9 @@ impl Connection {
     }
 
     /// Last retryable broker rejection observed for an opening producer.
+    ///
+    /// `None` after terminalization, because the slot is removed from the connection; read
+    /// [`crate::ProducerSlot::terminal_failure`] on the handle's slot instead (issue #935).
     #[must_use]
     pub fn producer_last_open_error(&self, handle: ProducerHandle) -> Option<(i32, String)> {
         self.producers
@@ -3164,6 +3469,7 @@ impl Connection {
                         // schedule fresh (issue #302).
                         producer.transient_open_attempts = 0;
                         producer.last_open_error = None;
+                        producer.reattach_immediately = false;
                         tracing::debug!(
                             target: "magnetar_proto::conn",
                             handle = ?handle,
@@ -3298,6 +3604,7 @@ impl Connection {
                                 consumer.has_ever_attached = true;
                                 consumer.transient_subscribe_attempts = 0;
                                 consumer.last_subscribe_error = None;
+                                consumer.reattach_immediately = false;
                             }
                             (waiter_id, flow_now)
                         })
@@ -3560,11 +3867,13 @@ impl Connection {
                 // state and emits `ProducerOpenFailed` / `SubscribeFailed`, allowing the
                 // client-owned retry loop to re-run lookup and routing with a fresh handle.
                 //
-                // Established handles retain state only for an ADR-0080 retryable rejection
-                // and emit the corresponding `*Transient` event for driver-owned
-                // reattachment. Terminal errors still remove the state and emit the ordinary
-                // failure event. Producer-open additionally retries both quota variants and
-                // `ProducerBusy`; subscribe additionally retries `ConsumerBusy`.
+                // Established handles go through `note_established_failure` (issue #935,
+                // ADR-0157): they keep re-attaching through the driver's retry leg and emit
+                // the corresponding `*Transient` event, except on a Java-terminal code
+                // (`TopicNotFound`; for a producer also `TopicTerminatedError` /
+                // `ProducerFenced`) or the opt-in `established_reattach_limit`, which
+                // terminalize the handle with a typed `TerminalFailure`. Scalable segment
+                // children keep the bounded ADR-0080 classification there.
                 match kind {
                     Some(PendingRequestKind::ProducerOpen { handle, .. }) => {
                         let current = self.producers.get(&handle).is_some_and(|slot| {
@@ -3580,20 +3889,6 @@ impl Connection {
                             );
                             return Ok(());
                         }
-                        // ADR-0080 classifies broker failures per operation.
-                        // The common retryable set covers metadata/persistence
-                        // loading, service readiness, and rate limiting;
-                        // producer-open additionally accepts both quota variants and
-                        // ProducerBusy. TopicNotFound, auth/schema, fencing,
-                        // termination, and unknown codes remain terminal.
-                        // Without this classification, magnetar removed the producer
-                        // state on every transient post-`docker restart` rebuild and
-                        // left every subsequent `producer.send()` hanging on a
-                        // "unknown producer handle".
-                        let retryable = crate::is_retryable_broker_error(
-                            crate::OperationKind::ProducerOpen,
-                            err.error,
-                        );
                         // Issue #406: a `ProducerBusy` under a name this
                         // connection abandoned an open for proves the
                         // registration completed broker-side AFTER the
@@ -3605,62 +3900,20 @@ impl Connection {
                             .producers
                             .get(&handle)
                             .is_some_and(|slot| slot.state.lock().has_ever_attached);
-                        if retryable && established {
-                            // The attachment failed — close the drain gate so no
-                            // staged send reaches the wire before the retry's
-                            // `ProducerSuccess` (the broker closes the whole
-                            // connection on a send to a not-ready producer).
-                            //
-                            // Bump the per-handle failure counter under the same
-                            // slot lock. Once the configured policy rejects
-                            // another re-issue (issue #302, ADR-0080), stop
-                            // emitting the recoverable `*Transient` event —
-                            // which would re-arm the driver's lookup+retry leg
-                            // forever — and install a TERMINAL failure so the
-                            // parked `send()` future surfaces `Err(PeerClosed)`
-                            // instead of hanging.
-                            let attempts = self.producers.get(&handle).map_or(u32::MAX, |slot| {
-                                let mut producer = slot.state.lock();
-                                slot.set_broker_ready(&mut producer, false, false);
-                                producer.last_open_error = Some((err.error, err.message.clone()));
-                                producer.transient_open_attempts =
-                                    producer.transient_open_attempts.saturating_add(1);
-                                producer.transient_open_attempts
-                            });
-                            if self.operation_retry.should_retry_after_failure(attempts) {
-                                self.driver_retries.push_back(crate::DriverRetry::Producer {
-                                    handle,
-                                    failed_request_id: request_id,
-                                    code: err.error,
-                                    message: err.message.clone(),
-                                });
-                                self.events.push_back(
-                                    ConnectionEvent::ProducerOpenFailedTransient {
-                                        handle,
-                                        code: err.error,
-                                        message: err.message.clone(),
-                                    },
-                                );
-                            } else {
-                                tracing::warn!(
-                                    target: "magnetar_proto::conn",
-                                    handle = ?handle,
-                                    code = err.error,
-                                    attempts,
-                                    "producer-open transient retry budget exhausted; \
-                                     surfacing terminal failure"
-                                );
-                                self.fail_producer_open_with_broker_error(
-                                    handle,
-                                    err.error,
-                                    &err.message,
-                                );
-                            }
-                        } else if established {
-                            self.fail_producer_open_with_broker_error(
-                                handle,
+                        if established {
+                            // Issue #935 / ADR-0157: every failure of an ESTABLISHED
+                            // producer's re-attach goes through the one policy point. It
+                            // closes the drain gate (Pulsar closes the WHOLE connection on
+                            // a send to a not-ready producer), bumps the failure counter,
+                            // and either arms the driver's lookup + retry leg or — for a
+                            // Java-terminal code, the opt-in limit, or a bounded segment
+                            // child — terminalizes the slot with a typed failure.
+                            let _ = self.note_established_failure(
+                                ReattachTarget::Producer(handle),
+                                request_id,
                                 err.error,
                                 &err.message,
+                                ReattachFailureSource::OpenError,
                             );
                         } else {
                             self.producers.remove(&handle);
@@ -3691,66 +3944,20 @@ impl Connection {
                             );
                             return Ok(());
                         }
-                        let retryable = crate::is_retryable_broker_error(
-                            crate::OperationKind::Subscribe,
-                            err.error,
-                        );
                         let established = self
                             .consumers
                             .get(&handle)
                             .is_some_and(|slot| slot.state.lock().has_ever_attached);
-                        if retryable && established {
-                            // Bump the per-handle attempt counter; give up
-                            // terminally once it crosses the cap (issue #302 —
-                            // companion to the producer arm above). A terminal
-                            // give-up installs a per-consumer terminal failure +
-                            // wakes parked `receive()` wakers so the future
-                            // resolves `Err` instead of blocking forever on a
-                            // subscription that will never come back.
-                            let attempts = match self.consumers.get(&handle) {
-                                Some(slot) => {
-                                    let mut c = slot.state.lock();
-                                    c.last_subscribe_error = Some((err.error, err.message.clone()));
-                                    c.transient_subscribe_attempts =
-                                        c.transient_subscribe_attempts.saturating_add(1);
-                                    c.transient_subscribe_attempts
-                                }
-                                // Consumer already gone — nothing to retry.
-                                None => u32::MAX,
-                            };
-                            if self.operation_retry.should_retry_after_failure(attempts) {
-                                self.events
-                                    .push_back(ConnectionEvent::SubscribeFailedTransient {
-                                        handle,
-                                        code: err.error,
-                                        message: err.message.clone(),
-                                    });
-                                self.driver_retries.push_back(crate::DriverRetry::Consumer {
-                                    handle,
-                                    failed_request_id: request_id,
-                                    code: err.error,
-                                    message: err.message.clone(),
-                                });
-                            } else {
-                                tracing::warn!(
-                                    target: "magnetar_proto::conn",
-                                    handle = ?handle,
-                                    code = err.error,
-                                    attempts,
-                                    "consumer-subscribe transient retry budget exhausted; \
-                                     surfacing terminal failure"
-                                );
-                                self.fail_consumer_subscribe_with_broker_error(
-                                    handle,
-                                    err.error,
-                                    &err.message,
-                                );
-                            }
-                        } else if established {
-                            self.fail_consumer_subscribe_with_broker_error(
-                                handle,
+                        if established {
+                            // Issue #935 / ADR-0157: the consumer twin of the producer arm
+                            // above. Only `TopicNotFound` (Java `isUnrecoverableError`) or
+                            // the opt-in limit terminalizes an established consumer.
+                            let _ = self.note_established_failure(
+                                ReattachTarget::Consumer(handle),
+                                request_id,
                                 err.error,
                                 &err.message,
+                                ReattachFailureSource::OpenError,
                             );
                         } else {
                             self.consumers.remove(&handle);
@@ -3991,18 +4198,25 @@ impl Connection {
                 // cluster `Some(url)` is the DEFAULT shape of a plain unload
                 // (`PersistentTopic.close` attaches the assigned lookup data whenever
                 // multi-phase bundle unload is on). Java uses the URL only as a dial hint
-                // and re-sends `CommandProducer` regardless; when it names this
-                // connection's broker the in-place open succeeds, otherwise it fails
-                // bounded through the ADR-0080 retry leg.
+                // and reconnects at once; when it names this connection's broker the
+                // in-place open succeeds. Otherwise the rejection reaches the issue #935
+                // policy point like any other established re-attach failure, and the
+                // one-shot `reattach_immediately` flag set below makes that first retry leg
+                // skip its backoff (Java's 0 ms reconnect). The URL itself is never dialed
+                // blindly: the leg resolves the owner through lookup (ADR-0157).
                 //
-                // Refs: Task #56, issue #451, ADR-0106.
+                // Refs: Task #56, issue #451, ADR-0106, issue #935.
                 let url = close.assigned_broker_service_url;
                 match self.emit_in_place_producer_reattach(handle) {
                     Some(request_id) => {
                         let (topic, epoch) = self
                             .producers
                             .get(&handle)
-                            .map(|slot| (slot.identity.topic.clone(), slot.state.lock().epoch))
+                            .map(|slot| {
+                                let mut producer = slot.state.lock();
+                                producer.reattach_immediately = url.is_some();
+                                (slot.identity.topic.clone(), producer.epoch)
+                            })
                             .unwrap_or_default();
                         // Bounded outside the macro: a `tracing` field expression only runs
                         // when a subscriber enables the level, and the sim-coverage gate
@@ -4127,12 +4341,20 @@ impl Connection {
                 // arm), so flow lands on a live consumer id rather than being
                 // dropped mid-subscribe.
                 //
-                // ONLY the same-broker (`None`) case is handled here. For
-                // `assigned_broker_service_url = Some(url)` (PIP-188 topic
-                // migration) the existing supervised-reconnect / migration path
-                // is left untouched — that consumer is supposed to reconnect on
-                // the new URL, not re-subscribe on this socket.
-                if close.assigned_broker_service_url.is_none() {
+                // Issue #935: an ESTABLISHED consumer takes the same path for
+                // `assigned_broker_service_url = Some(url)` — the Extensible-Load-Manager
+                // shape of a plain unload. Before, it only surfaced a
+                // `ConsumerClosedByBroker` event no driver reads, and the consumer stayed
+                // detached forever. When the URL names another broker, the in-place
+                // re-subscribe is rejected and the established-reattach policy takes
+                // over; the one-shot `reattach_immediately` flag makes that first leg
+                // skip its backoff. A provisional consumer (initial subscribe in flight)
+                // still gets the event, whose reader is its subscribe waiter.
+                let established = self
+                    .consumers
+                    .get(&handle)
+                    .is_some_and(|slot| slot.state.lock().has_ever_attached);
+                if close.assigned_broker_service_url.is_none() || established {
                     // Issue #346: an ack in flight when the broker tears this
                     // consumer's dispatcher down is orphaned — the old consumer id
                     // is gone, so no `CommandAckResponse` for it will EVER arrive on
@@ -4158,17 +4380,20 @@ impl Connection {
                     // wait is parked, mistake it for a terminal close). The
                     // method drains any older stale close events for this handle.
                     if self.emit_in_place_consumer_resubscribe(handle).is_some() {
+                        let assigned = close.assigned_broker_service_url.is_some();
+                        if let Some(slot) = self.consumers.get(&handle) {
+                            slot.state.lock().reattach_immediately = assigned;
+                        }
                         tracing::debug!(
                             target: "magnetar_proto::conn",
                             handle = ?handle,
-                            "broker closed running consumer (same-broker, url=None); \
-                             re-subscribed in place (#307)"
+                            assigned,
+                            "broker closed running consumer; re-subscribed in place (#307, #935)"
                         );
                     }
                 } else {
-                    // PIP-188 topic migration (`assigned_broker_service_url`
-                    // set): the supervised reconnect / migration path owns the
-                    // re-attach on the new URL — surface the event for it.
+                    // A provisional consumer with an assigned URL: its subscribe waiter
+                    // owns the outcome — surface the event for it.
                     self.events
                         .push_back(ConnectionEvent::ConsumerClosedByBroker {
                             handle,
@@ -5668,14 +5893,16 @@ impl Connection {
     /// Dispose of one `CommandProducer` whose `operation_timeout` elapsed without a reply
     /// (issue #887, ADR-0125).
     ///
-    /// Treats the silence as the transient open failure it is and rides the ADR-0080 legs the
-    /// `CommandError` arm already owns: the drain gate stays shut (Pulsar closes the WHOLE
-    /// connection on a `CommandSend` for a producer that is not ready), the per-handle
-    /// failure counter is bumped under the same slot lock, and the configured
-    /// [`crate::OperationRetryConfig`] decides between one more `DriverRetry::Producer` leg
-    /// and [`Self::fail_producer_open_with_broker_error`]. The caller has already proved the
-    /// slot `has_ever_attached`, so the first-attachment branch of the `CommandError` arm
-    /// cannot apply here.
+    /// Treats the silence as the transient open failure it is and rides the legs the
+    /// `CommandError` arm already owns, through the same policy point
+    /// ([`Self::note_established_failure`], issue #935): the drain gate stays shut (Pulsar
+    /// closes the WHOLE connection on a `CommandSend` for a producer that is not ready), the
+    /// per-handle failure counter is bumped under the same slot lock, and the policy decides
+    /// between one more `DriverRetry::Producer` leg (the default) and a typed terminal
+    /// failure (the opt-in `established_reattach_limit`, or a bounded segment child's
+    /// [`crate::OperationRetryConfig`]). The caller has already proved the slot
+    /// `has_ever_attached`, so the first-attachment branch of the `CommandError` arm cannot
+    /// apply here.
     ///
     /// `open_request_id` is deliberately LEFT at the expired generation, exactly as the
     /// `CommandError` arm leaves it: it is the retry leg's liveness token
@@ -5683,7 +5910,7 @@ impl Connection {
     /// before `retry_producer_open_if_current` re-emits), so clearing it here would arm a leg
     /// that then refuses to fire and leave the slot with neither a pending open nor a retry.
     /// In-place re-attach eligibility returns when the retry's own `CommandProducerSuccess`
-    /// clears the id, or when the budget runs out and the slot is terminalized.
+    /// clears the id, or when the slot is terminalized.
     ///
     /// Lock-ordering (ADR-0038): the global mutex is held by the `&mut self` receiver, the
     /// per-slot mutex is taken below it in one scoped acquisition, and
@@ -5691,22 +5918,14 @@ impl Connection {
     /// is dropped.
     fn expire_pending_producer_open(&mut self, rid: RequestId, handle: ProducerHandle) {
         self.pending_requests.remove(&rid);
-        // `u32::MAX` for a slot that is already gone, exactly as the `CommandError` arm
-        // does: the retry budget then refuses, and `fail_producer_open_with_broker_error`
-        // tolerates a missing slot (it pushes the terminal event and nothing else).
-        let attempts = self.producers.get(&handle).map_or(u32::MAX, |slot| {
-            let mut producer = slot.state.lock();
-            slot.set_broker_ready(&mut producer, false, false);
-            producer.last_open_error = Some((
-                PRODUCER_OPEN_TIMEOUT_CODE,
-                PRODUCER_OPEN_TIMEOUT_MESSAGE.to_owned(),
-            ));
-            producer.transient_open_attempts = producer.transient_open_attempts.saturating_add(1);
-            producer.transient_open_attempts
-        });
         // Bounded outside the macro: a `tracing` field expression only runs when a
         // subscriber enables the level, and the sim-coverage gate runs with none.
         let operation_timeout_ms = self.config.operation_timeout.as_millis() as u64;
+        let attempts = self
+            .producers
+            .get(&handle)
+            .map_or(0, |slot| slot.state.lock().transient_open_attempts)
+            .saturating_add(1);
         tracing::warn!(
             target: "magnetar_proto::conn",
             handle = ?handle,
@@ -5715,26 +5934,18 @@ impl Connection {
             operation_timeout_ms,
             "producer open unanswered within operation_timeout",
         );
-        if self.operation_retry.should_retry_after_failure(attempts) {
-            self.driver_retries.push_back(crate::DriverRetry::Producer {
-                handle,
-                failed_request_id: rid,
-                code: PRODUCER_OPEN_TIMEOUT_CODE,
-                message: PRODUCER_OPEN_TIMEOUT_MESSAGE.to_owned(),
-            });
-            self.events
-                .push_back(ConnectionEvent::ProducerOpenFailedTransient {
-                    handle,
-                    code: PRODUCER_OPEN_TIMEOUT_CODE,
-                    message: PRODUCER_OPEN_TIMEOUT_MESSAGE.to_owned(),
-                });
-        } else {
-            self.fail_producer_open_with_broker_error(
-                handle,
-                PRODUCER_OPEN_TIMEOUT_CODE,
-                PRODUCER_OPEN_TIMEOUT_MESSAGE,
-            );
-        }
+        // Issue #935 / ADR-0157: the silence is one more established re-attach failure,
+        // decided by the same policy point as a broker `CommandError`. It re-arms the leg by
+        // default and terminalizes only under the opt-in limit (or for a bounded segment
+        // child). A slot that is already gone is terminalized there, which pushes the
+        // terminal event and nothing else.
+        let _ = self.note_established_failure(
+            ReattachTarget::Producer(handle),
+            rid,
+            PRODUCER_OPEN_TIMEOUT_CODE,
+            PRODUCER_OPEN_TIMEOUT_MESSAGE,
+            ReattachFailureSource::OpenTimeout,
+        );
     }
 
     /// Install an `OpOutcome::Terminal` for each op drained out of `handle`'s pending queue and
@@ -13480,148 +13691,467 @@ mod conn_state_tests {
             .expect("handle CommandError");
     }
 
-    /// #302 (proto unit, producer): the FIRST transient producer-open failure
-    /// bumps the attempt counter to 1 and re-emits a recoverable
-    /// `ProducerOpenFailedTransient`; a SECOND transient failure on the retry
-    /// bumps it to 2 and re-emits again (proving the retry re-arms across
-    /// MULTIPLE failures — no existing test exercised a repeated transient
-    /// failure). Driving the counter past the default configured retry count
-    /// then terminalizes the open: the parked `send()` future's waker fires and
-    /// the `Send` outcome flips to `Terminal` (so `send()` returns `Err` instead
-    /// of hanging on the closed `broker_ready` drain gate forever).
-    #[test]
-    fn transient_producer_open_retries_then_terminalizes_and_wakes_send() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::task::{Wake, Waker};
+    /// Feed a `CommandError` with an explicit `code` correlated with `request_id`.
+    fn feed_reattach_error(conn: &mut Connection, request_id: RequestId, code: pb::ServerError) {
+        let err = pb::BaseCommand {
+            r#type: pb::base_command::Type::Error as i32,
+            error: Some(pb::CommandError {
+                request_id: request_id.0,
+                error: code as i32,
+                message: format!("rejected with {code:?}"),
+            }),
+            ..Default::default()
+        };
+        let mut buf = bytes::BytesMut::new();
+        encode_command(&mut buf, &err).expect("encode CommandError");
+        conn.handle_bytes(Instant::now(), &buf)
+            .expect("handle CommandError");
+    }
 
-        struct CountingWake(AtomicUsize);
-        impl Wake for CountingWake {
-            fn wake(self: Arc<Self>) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-            fn wake_by_ref(self: &Arc<Self>) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
+    /// Counting waker shared by the issue #935 tests.
+    struct ReattachCountingWake(std::sync::atomic::AtomicUsize);
+    impl std::task::Wake for ReattachCountingWake {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
+        fn wake_by_ref(self: &std::sync::Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
 
+    /// Handshake + one attached (established) producer on `topic` under `retry`.
+    fn established_producer(
+        topic: &str,
+        retry: crate::OperationRetryConfig,
+    ) -> (Connection, ProducerHandle) {
         let mut conn = Connection::new(
             ConnectionConfig::default(),
             std::sync::Arc::new(std::time::SystemTime::now),
         );
+        conn.set_operation_retry_config(retry);
+        let handle = reattach_attached_producer(&mut conn, topic);
+        (conn, handle)
+    }
+
+    /// Handshake + one attached (established) consumer on `topic` under `retry`.
+    fn established_consumer(
+        topic: &str,
+        retry: crate::OperationRetryConfig,
+    ) -> (Connection, ConsumerHandle) {
+        let mut conn = Connection::new(
+            ConnectionConfig::default(),
+            std::sync::Arc::new(std::time::SystemTime::now),
+        );
+        conn.set_operation_retry_config(retry);
         conn.begin_handshake().expect("handshake");
         conn.handle_bytes(Instant::now(), &handshake_response_bytes())
             .expect("handle handshake");
-        while conn.poll_event().is_some() {}
-        let _ = drain_outbound_commands(&mut conn);
-
-        // Model an established producer being reattached: provisional failures
-        // return to the routing-aware client and do not use this per-handle path.
-        let mut request_id = RequestId(conn.peek_next_request_id_for_test());
-        let handle = conn.create_producer(CreateProducerRequest {
-            topic: "persistent://public/default/no-bundle".to_owned(),
+        let rid = conn.peek_next_request_id_for_test();
+        let handle = conn.subscribe(SubscribeRequest {
+            topic: topic.to_owned(),
+            subscription: "reattach-935".to_owned(),
+            sub_type: pb::command_subscribe::SubType::Exclusive,
             ..Default::default()
         });
-        conn.producer(handle)
-            .expect("producer exists")
-            .state
-            .lock()
-            .has_ever_attached = true;
+        feed_subscribe_success(&mut conn, rid);
+        let _ = drain_outbound_commands(&mut conn);
+        while conn.poll_event().is_some() {}
+        (conn, handle)
+    }
 
-        // A staged send parks a user waker on the Send key. It can never flow
-        // while `broker_ready` is false (the drain gate), so its future stays
-        // PENDING until the open terminalizes (issue #302's hang).
-        let counter = Arc::new(CountingWake(AtomicUsize::new(0)));
+    /// Re-attach an established producer through a broker close: returns the in-place
+    /// re-attach request id.
+    fn detach_established_producer(conn: &mut Connection, handle: ProducerHandle) -> RequestId {
+        let rid = RequestId(conn.peek_next_request_id_for_test());
+        conn.handle_bytes(Instant::now(), &close_producer_frame(handle, None))
+            .expect("handle CommandCloseProducer");
+        let _ = drain_outbound_commands(conn);
+        while conn.poll_event().is_some() {}
+        rid
+    }
+
+    /// Re-attach an established consumer: returns the re-subscribe request id.
+    fn detach_established_consumer(conn: &mut Connection, handle: ConsumerHandle) -> RequestId {
+        let rid = RequestId(conn.peek_next_request_id_for_test());
+        conn.handle_bytes(Instant::now(), &close_consumer_frame_with_url(handle, None))
+            .expect("handle CommandCloseConsumer");
+        let _ = drain_outbound_commands(conn);
+        while conn.poll_event().is_some() {}
+        rid
+    }
+
+    fn close_consumer_frame_with_url(
+        handle: ConsumerHandle,
+        url: Option<String>,
+    ) -> bytes::BytesMut {
+        let cmd = pb::BaseCommand {
+            r#type: pb::base_command::Type::CloseConsumer as i32,
+            close_consumer: Some(pb::CommandCloseConsumer {
+                consumer_id: handle.0,
+                request_id: 0,
+                assigned_broker_service_url: url,
+                assigned_broker_service_url_tls: None,
+            }),
+            ..Default::default()
+        };
+        let mut buf = bytes::BytesMut::new();
+        encode_command(&mut buf, &cmd).expect("encode CommandCloseConsumer");
+        buf
+    }
+
+    /// Issue #935 (proto unit, producer): an ESTABLISHED producer is no longer bounded by
+    /// `max_retries`. Three times the default budget of `ServiceNotReady` rejections, each
+    /// followed by the leg's re-issue, every one arms another `DriverRetry` and its
+    /// `ProducerOpenFailedTransient` twin — never a terminal `ProducerOpenFailed`. The slot
+    /// survives, the staged send stays parked (no outcome, no wake), and the eventual
+    /// `ProducerSuccess` resets the counter and drains the send.
+    #[test]
+    fn established_producer_keeps_reattaching_past_max_retries() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        use std::task::Waker;
+
+        let (mut conn, handle) = established_producer(
+            "persistent://public/default/reattach-935",
+            crate::OperationRetryConfig::default(),
+        );
+        let mut request_id = detach_established_producer(&mut conn, handle);
+
+        let counter = Arc::new(ReattachCountingWake(std::sync::atomic::AtomicUsize::new(0)));
         let waker: Waker = Arc::clone(&counter).into();
         let seq = conn
-            .send(
-                handle,
-                crate::producer::OutgoingMessage {
-                    payload: bytes::Bytes::from_static(b"hi"),
-                    metadata: pb::MessageMetadata::default(),
-                    uncompressed_size: 2,
-                    num_messages: 1,
-                    txn_id: None,
-                    source_message_id: None,
-                },
-                0,
-                Instant::now(),
-            )
-            .expect("send queues");
+            .send(handle, reattach_outgoing(b"parked"), 0, Instant::now())
+            .expect("send queues while re-attaching");
         let send_key = PendingOpKey::Send(handle, seq);
         conn.register_waker(send_key, waker);
 
-        // First transient rejection → attempt 1, recoverable event re-emitted.
-        feed_transient_error(&mut conn, request_id);
-        assert!(
-            conn.take_outcome(PendingOpKey::Request(request_id))
-                .is_none(),
-            "producer-open uses typed events; its request outcome must not leak"
-        );
-        assert_eq!(conn.producer_transient_open_attempts(handle), 1);
-        assert!(matches!(
-            conn.poll_event(),
-            Some(ConnectionEvent::ProducerOpenFailedTransient { .. })
-        ));
-
-        // Drive a SECOND retry + transient rejection: re-issue the open (as the
-        // engine's retry leg would) and bounce it again. Attempt → 2, still
-        // recoverable.
-        let _ = drain_outbound_commands(&mut conn);
-        request_id = conn
-            .retry_producer_open_if_current(handle, request_id)
-            .expect("retry re-issues open");
-        feed_transient_error(&mut conn, request_id);
-        assert_eq!(conn.producer_transient_open_attempts(handle), 2);
-        assert!(matches!(
-            conn.poll_event(),
-            Some(ConnectionEvent::ProducerOpenFailedTransient { .. })
-        ));
-
-        // Now exhaust the budget: keep re-issuing + bouncing until the counter
-        // crosses the default configured retry count. The crossing event must
-        // be a TERMINAL `ProducerOpenFailed`, NOT another transient.
-        let mut saw_terminal = false;
-        for _ in 0..(MAX_TRANSIENT_OPEN_RETRIES + 4) {
-            let _ = drain_outbound_commands(&mut conn);
-            let Some(rid) = conn.retry_producer_open_if_current(handle, request_id) else {
-                // Producer was removed by the terminal give-up.
-                break;
-            };
-            request_id = rid;
-            feed_transient_error(&mut conn, rid);
-            match conn.poll_event() {
-                Some(ConnectionEvent::ProducerOpenFailed { handle: h, .. }) => {
+        for attempt in 1..=(3 * MAX_TRANSIENT_OPEN_RETRIES) {
+            feed_reattach_error(&mut conn, request_id, pb::ServerError::ServiceNotReady);
+            assert!(
+                conn.events.iter().any(|event| matches!(
+                    event,
+                    ConnectionEvent::ProducerOpenFailedTransient { handle: h, .. } if *h == handle
+                )),
+                "rejection {attempt} must surface the recoverable event"
+            );
+            match conn.poll_driver_retry() {
+                Some(crate::DriverRetry::Producer {
+                    handle: h,
+                    failed_request_id,
+                    attempts,
+                    ..
+                }) => {
                     assert_eq!(h, handle);
-                    saw_terminal = true;
-                    break;
+                    assert_eq!(failed_request_id, request_id);
+                    assert_eq!(attempts, attempt);
                 }
-                Some(ConnectionEvent::ProducerOpenFailedTransient { .. }) => {}
-                other => panic!("unexpected event during retry loop: {other:?}"),
+                other => panic!("rejection {attempt} must arm a retry leg, got {other:?}"),
             }
+            assert!(
+                !conn
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, ConnectionEvent::ProducerOpenFailed { .. })),
+                "an established producer must never be budget-terminalized"
+            );
+            assert!(conn.producer(handle).is_some(), "the slot survives");
+            assert!(conn.take_outcome(send_key).is_none());
+            assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+            assert_eq!(conn.producer_transient_open_attempts(handle), attempt);
+            request_id = conn
+                .retry_producer_open_if_current(handle, request_id)
+                .expect("the leg re-issues the open");
+            let _ = drain_outbound_commands(&mut conn);
         }
+
+        ack_producer_success(&mut conn, request_id.0);
+        assert_eq!(conn.producer_transient_open_attempts(handle), 0);
+        let sends = drain_outbound_commands(&mut conn);
         assert!(
-            saw_terminal,
-            "transient retries must terminalize once the budget is exhausted"
+            sends
+                .iter()
+                .any(|cmd| cmd.r#type == pb::base_command::Type::Send as i32),
+            "the parked send is replayed once the re-attach is acked"
+        );
+        assert_eq!(
+            conn.producer(handle).expect("slot").handle_state(),
+            crate::HandleState::Ready
+        );
+    }
+
+    /// Issue #935: authorization and the other non-retryable-for-a-create codes are retried
+    /// for an ESTABLISHED producer, like the Java client's `connectionOpened`.
+    #[test]
+    fn authorization_error_on_established_reattach_retries_like_java() {
+        let (mut conn, handle) = established_producer(
+            "persistent://public/default/reattach-935-auth",
+            crate::OperationRetryConfig::default(),
+        );
+        let request_id = detach_established_producer(&mut conn, handle);
+        feed_reattach_error(&mut conn, request_id, pb::ServerError::AuthorizationError);
+        assert!(matches!(
+            conn.poll_driver_retry(),
+            Some(crate::DriverRetry::Producer { handle: h, .. }) if h == handle
+        ));
+        let slot = conn.producer(handle).expect("slot retained");
+        assert!(slot.terminal_failure().is_none());
+        assert_eq!(
+            slot.handle_state(),
+            crate::HandleState::Reattaching {
+                attempts: 1,
+                last_error: Some((
+                    pb::ServerError::AuthorizationError as i32,
+                    "rejected with AuthorizationError".to_owned()
+                )),
+            }
+        );
+    }
+
+    /// Issue #935: the opt-in limit restores a bounded give-up with a typed failure.
+    #[test]
+    fn established_reattach_limit_terminalizes_with_typed_failure() {
+        let (mut conn, handle) = established_producer(
+            "persistent://public/default/reattach-935-limit",
+            crate::OperationRetryConfig::default(),
+        );
+        conn.set_established_reattach_limit(Some(2));
+        assert_eq!(conn.established_reattach_limit(), Some(2));
+        let slot = conn.producer(handle).expect("slot").clone();
+        let mut request_id = detach_established_producer(&mut conn, handle);
+        for _ in 0..2 {
+            feed_reattach_error(&mut conn, request_id, pb::ServerError::ServiceNotReady);
+            assert!(conn.poll_driver_retry().is_some());
+            request_id = conn
+                .retry_producer_open_if_current(handle, request_id)
+                .expect("re-issue");
+        }
+        feed_reattach_error(&mut conn, request_id, pb::ServerError::ServiceNotReady);
+        assert!(conn.poll_driver_retry().is_none());
+        assert!(conn.producer(handle).is_none());
+        let failure = slot.terminal_failure().expect("typed failure");
+        assert_eq!(
+            failure.kind,
+            crate::TerminalFailureKind::ReattachLimitExceeded
+        );
+        assert_eq!(failure.code, pb::ServerError::ServiceNotReady as i32);
+        assert_eq!(slot.handle_state(), crate::HandleState::Terminated(failure));
+    }
+
+    /// Issue #935: scalable segment children keep the bounded ADR-0080 policy.
+    #[test]
+    fn segment_topic_children_keep_the_bounded_policy() {
+        let (mut conn, handle) = established_producer(
+            "segment://public/default/scalable-935/0000",
+            crate::OperationRetryConfig {
+                max_retries: Some(2),
+                ..crate::OperationRetryConfig::default()
+            },
+        );
+        let slot = conn.producer(handle).expect("slot").clone();
+        let mut request_id = detach_established_producer(&mut conn, handle);
+        for attempt in 1..=2 {
+            feed_reattach_error(&mut conn, request_id, pb::ServerError::ServiceNotReady);
+            assert!(
+                conn.poll_driver_retry().is_some(),
+                "attempt {attempt} retries"
+            );
+            assert_eq!(
+                conn.reattach_delay(ReattachTarget::Producer(handle)),
+                conn.operation_retry_config().delay_after_failure(attempt),
+                "a segment child keeps the unseeded schedule"
+            );
+            request_id = conn
+                .retry_producer_open_if_current(handle, request_id)
+                .expect("re-issue");
+        }
+        feed_reattach_error(&mut conn, request_id, pb::ServerError::ServiceNotReady);
+        assert!(conn.producer(handle).is_none(), "terminal after 3 failures");
+        assert_eq!(
+            slot.terminal_failure().map(|f| f.kind),
+            Some(crate::TerminalFailureKind::ReattachLimitExceeded)
         );
 
-        // The parked send waker fired and the Send key now resolves Terminal so
-        // `send()` returns Err — no permanent hang.
-        assert!(
-            counter.0.load(Ordering::SeqCst) >= 1,
-            "parked send waker must fire on terminal give-up"
+        // A non-retryable code terminalizes a segment child at once.
+        let (mut conn, handle) = established_producer(
+            "segment://public/default/scalable-935/0001",
+            crate::OperationRetryConfig::default(),
         );
-        assert!(
-            matches!(
-                conn.take_outcome(send_key),
-                Some(OpOutcome::Terminal { .. })
-            ),
-            "staged send surfaces Terminal so send() returns Err"
+        let slot = conn.producer(handle).expect("slot").clone();
+        let request_id = detach_established_producer(&mut conn, handle);
+        feed_reattach_error(&mut conn, request_id, pb::ServerError::AuthorizationError);
+        assert_eq!(
+            slot.terminal_failure().map(|f| f.kind),
+            Some(crate::TerminalFailureKind::Rejected)
         );
-        assert!(
-            conn.producer(handle).is_none(),
-            "terminal give-up drops the producer state"
+    }
+
+    /// Issue #935: `log_escalate` marks the first failure, every power of two, and every
+    /// change of broker code.
+    #[test]
+    fn log_escalation_marks_first_power_of_two_and_code_change() {
+        let (mut conn, handle) = established_producer(
+            "persistent://public/default/reattach-935-log",
+            crate::OperationRetryConfig::default(),
         );
+        let mut request_id = detach_established_producer(&mut conn, handle);
+        let codes = [
+            pb::ServerError::ServiceNotReady,
+            pb::ServerError::ServiceNotReady,
+            pb::ServerError::ServiceNotReady,
+            pb::ServerError::ServiceNotReady,
+            pb::ServerError::ServiceNotReady,
+            pb::ServerError::MetadataError,
+            pb::ServerError::MetadataError,
+        ];
+        let mut escalations = Vec::new();
+        for code in codes {
+            feed_reattach_error(&mut conn, request_id, code);
+            match conn.poll_driver_retry() {
+                Some(crate::DriverRetry::Producer { log_escalate, .. }) => {
+                    escalations.push(log_escalate);
+                }
+                other => panic!("expected a producer retry, got {other:?}"),
+            }
+            request_id = conn
+                .retry_producer_open_if_current(handle, request_id)
+                .expect("re-issue");
+        }
+        assert_eq!(
+            escalations,
+            vec![true, true, false, true, false, true, false],
+            "attempts 1, 2, 4 escalate; 6 escalates on the code change"
+        );
+    }
+
+    /// Issue #935: a retry-leg lookup failure pushes no driver retry (the leg loops itself),
+    /// but its `Retry` decision carries the attempt count and the same WARN escalation as an
+    /// open failure, so a leg whose lookups keep failing still logs at WARN.
+    #[test]
+    fn lookup_failures_report_attempts_and_log_escalation() {
+        let (mut conn, handle) = established_producer(
+            "persistent://public/default/reattach-935-lookup-log",
+            crate::OperationRetryConfig::default(),
+        );
+        let request_id = detach_established_producer(&mut conn, handle);
+        let codes = [
+            pb::ServerError::ServiceNotReady,
+            pb::ServerError::ServiceNotReady,
+            pb::ServerError::ServiceNotReady,
+            pb::ServerError::AuthorizationError,
+        ];
+        let mut decisions = Vec::new();
+        for code in codes {
+            decisions.push(conn.note_established_failure(
+                ReattachTarget::Producer(handle),
+                request_id,
+                code as i32,
+                "lookup failed",
+                ReattachFailureSource::Lookup,
+            ));
+            assert!(
+                conn.poll_driver_retry().is_none(),
+                "a lookup failure arms no new leg"
+            );
+        }
+        let retry = |attempts, log_escalate| ReattachDecision::Retry {
+            attempts,
+            log_escalate,
+        };
+        assert_eq!(
+            decisions,
+            vec![
+                retry(1, true),
+                retry(2, true),
+                retry(3, false),
+                retry(4, true)
+            ],
+            "attempts 1, 2, 4 escalate, and 4 is also a code change"
+        );
+    }
+
+    /// Issue #935: the typed slot API keeps the cause a runtime needs to map a rejected send.
+    #[test]
+    fn try_queue_send_reserved_returns_typed_producer_error() {
+        let (mut conn, handle) = established_producer(
+            "persistent://public/default/typed-send-935",
+            crate::OperationRetryConfig::default(),
+        );
+        let slot = conn.producer(handle).expect("slot").clone();
+        slot.state.lock().max_message_size = 4;
+        let oversized = slot.try_queue_send_reserved(
+            reattach_outgoing(b"too large"),
+            MemoryReservation::default(),
+            0,
+            Instant::now(),
+        );
+        assert!(matches!(
+            oversized,
+            Err(crate::ProducerError::MessageTooLarge { .. })
+        ));
+        let _ = conn.close_producer(handle);
+        let closed = slot.try_queue_send_reserved(
+            reattach_outgoing(b"x"),
+            MemoryReservation::default(),
+            0,
+            Instant::now(),
+        );
+        assert!(matches!(closed, Err(crate::ProducerError::Closed)));
+        assert_eq!(slot.handle_state(), crate::HandleState::Closed);
+    }
+
+    /// Issue #935: Ready → Reattaching{attempts, last_error} → Ready → Terminated.
+    #[test]
+    fn handle_state_transitions() {
+        let (mut conn, handle) = established_producer(
+            "persistent://public/default/state-935",
+            crate::OperationRetryConfig::default(),
+        );
+        let slot = conn.producer(handle).expect("slot").clone();
+        assert_eq!(slot.handle_state(), crate::HandleState::Ready);
+        let request_id = detach_established_producer(&mut conn, handle);
+        assert_eq!(
+            slot.handle_state(),
+            crate::HandleState::Reattaching {
+                attempts: 0,
+                last_error: None
+            }
+        );
+        feed_reattach_error(&mut conn, request_id, pb::ServerError::ServiceNotReady);
+        assert_eq!(
+            slot.handle_state(),
+            crate::HandleState::Reattaching {
+                attempts: 1,
+                last_error: Some((
+                    pb::ServerError::ServiceNotReady as i32,
+                    "rejected with ServiceNotReady".to_owned()
+                )),
+            }
+        );
+        let retry = conn
+            .retry_producer_open_if_current(handle, request_id)
+            .expect("re-issue");
+        ack_producer_success(&mut conn, retry.0);
+        assert_eq!(slot.handle_state(), crate::HandleState::Ready);
+        let request_id = detach_established_producer(&mut conn, handle);
+        feed_reattach_error(&mut conn, request_id, pb::ServerError::ProducerFenced);
+        let failure = slot.terminal_failure().expect("typed");
+        assert!(failure.is_fenced());
+        assert!(!failure.is_topic_terminated());
+        assert_eq!(slot.handle_state(), crate::HandleState::Terminated(failure));
+
+        let (mut conn, consumer) = established_consumer(
+            "persistent://public/default/state-935-consumer",
+            crate::OperationRetryConfig::default(),
+        );
+        let slot = conn.consumer(consumer).expect("slot").clone();
+        assert_eq!(slot.handle_state(), crate::HandleState::Ready);
+        let _ = detach_established_consumer(&mut conn, consumer);
+        assert!(matches!(
+            slot.handle_state(),
+            crate::HandleState::Reattaching { attempts: 0, .. }
+        ));
+        let _ = conn.close_consumer(consumer, Instant::now());
+        assert_eq!(slot.handle_state(), crate::HandleState::Closed);
     }
 
     #[test]
@@ -13806,112 +14336,110 @@ mod conn_state_tests {
         assert!(conn.consumer_handle_is_terminal(consumer));
     }
 
-    /// #302 (proto unit, consumer): the twin of the producer test. Repeated
-    /// transient subscribe failures bump the attempt counter; the give-up past
-    /// the cap installs a per-consumer terminal failure, wakes the parked
-    /// `receive()` waker, and makes `consumer_handle_is_terminal` return true
-    /// (so `receive()` resolves `Err` instead of blocking on a subscription
-    /// that will never reattach with `available_permits = 0`).
+    /// Issue #935: the Java terminal set. A producer re-attach rejected with
+    /// `TopicNotFound`, `TopicTerminatedError` or `ProducerFenced` (and a consumer one with
+    /// `TopicNotFound`) is terminal; the typed failure carries the kind and code, and the
+    /// drained send resolves `Terminal`.
     #[test]
-    fn transient_subscribe_retries_then_terminalizes_and_wakes_receive() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::task::{Wake, Waker};
-
-        struct CountingWake(AtomicUsize);
-        impl Wake for CountingWake {
-            fn wake(self: Arc<Self>) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-            fn wake_by_ref(self: &Arc<Self>) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
+    fn permanent_reattachment_errors_record_typed_terminal_failures() {
+        for (code, kind) in [
+            (
+                pb::ServerError::TopicNotFound,
+                crate::TerminalFailureKind::TopicNotFound,
+            ),
+            (
+                pb::ServerError::TopicTerminatedError,
+                crate::TerminalFailureKind::TopicTerminated,
+            ),
+            (
+                pb::ServerError::ProducerFenced,
+                crate::TerminalFailureKind::ProducerFenced,
+            ),
+        ] {
+            let (mut conn, handle) = established_producer(
+                "persistent://public/default/reattach-935-terminal",
+                crate::OperationRetryConfig::default(),
+            );
+            let slot = conn.producer(handle).expect("slot").clone();
+            let request_id = detach_established_producer(&mut conn, handle);
+            let seq = conn
+                .send(handle, reattach_outgoing(b"doomed"), 0, Instant::now())
+                .expect("queue");
+            conn.register_waker(PendingOpKey::Send(handle, seq), futures_noop_waker());
+            feed_reattach_error(&mut conn, request_id, code);
+            let failure = slot.terminal_failure().expect("typed failure");
+            assert_eq!(failure.kind, kind);
+            assert_eq!(failure.code, code as i32);
+            assert!(matches!(
+                conn.take_outcome(PendingOpKey::Send(handle, seq)),
+                Some(OpOutcome::Terminal { .. })
+            ));
+            assert!(conn.poll_driver_retry().is_none());
         }
 
-        let mut conn = Connection::new(
-            ConnectionConfig::default(),
-            std::sync::Arc::new(std::time::SystemTime::now),
+        let (mut conn, handle) = established_consumer(
+            "persistent://public/default/reattach-935-terminal-consumer",
+            crate::OperationRetryConfig::default(),
         );
-        conn.begin_handshake().expect("handshake");
-        conn.handle_bytes(Instant::now(), &handshake_response_bytes())
-            .expect("handle handshake");
-        while conn.poll_event().is_some() {}
-        let _ = drain_outbound_commands(&mut conn);
-
-        let mut request_id = RequestId(conn.peek_next_request_id_for_test());
-        let handle = conn.subscribe(SubscribeRequest {
-            topic: "persistent://public/default/no-bundle".to_owned(),
-            subscription: "retry-302".to_owned(),
-            sub_type: pb::command_subscribe::SubType::Exclusive,
-            ..Default::default()
-        });
-        conn.consumer(handle)
-            .expect("consumer exists")
-            .state
-            .lock()
-            .has_ever_attached = true;
-
-        // Park a receive waker on the consumer (the future that would hang).
-        let counter = Arc::new(CountingWake(AtomicUsize::new(0)));
-        let waker: Waker = Arc::clone(&counter).into();
-        conn.register_consumer_receive_waker(handle, waker)
-            .expect("register receive waker");
-
-        // First transient → attempt 1, recoverable.
-        feed_transient_error(&mut conn, request_id);
-        assert!(
-            conn.take_outcome(PendingOpKey::Request(request_id))
-                .is_none(),
-            "subscribe uses typed events; its request outcome must not leak"
-        );
-        assert_eq!(conn.consumer_transient_subscribe_attempts(handle), 1);
-        assert!(matches!(
-            conn.poll_event(),
-            Some(ConnectionEvent::SubscribeFailedTransient { .. })
-        ));
-        assert!(
-            !conn.consumer_handle_is_terminal(handle),
-            "a recoverable transient subscribe must NOT be terminal"
-        );
-
-        // Exhaust the budget.
-        let mut saw_terminal = false;
-        for _ in 0..(MAX_TRANSIENT_OPEN_RETRIES + 4) {
-            let _ = drain_outbound_commands(&mut conn);
-            let Some(rid) = conn.retry_consumer_subscribe_if_current(handle, request_id) else {
-                break;
-            };
-            request_id = rid;
-            feed_transient_error(&mut conn, request_id);
-            match conn.poll_event() {
-                Some(ConnectionEvent::SubscribeFailed { handle: h, .. }) => {
-                    assert_eq!(h, handle);
-                    saw_terminal = true;
-                    break;
-                }
-                Some(ConnectionEvent::SubscribeFailedTransient { .. }) => {}
-                other => panic!("unexpected event during subscribe retry loop: {other:?}"),
-            }
-        }
-        assert!(
-            saw_terminal,
-            "transient subscribe retries must terminalize once the budget is exhausted"
-        );
-
-        // The parked receive waker fired, the handle is now terminal, and the
-        // consumer slot is RETAINED so the parked future can read the marker.
-        assert!(
-            counter.0.load(Ordering::SeqCst) >= 1,
-            "parked receive waker must fire on terminal give-up"
-        );
-        assert!(
-            conn.consumer_handle_is_terminal(handle),
-            "terminal give-up makes the handle terminal so receive() returns Err"
-        );
+        let request_id = detach_established_consumer(&mut conn, handle);
+        feed_reattach_error(&mut conn, request_id, pb::ServerError::TopicNotFound);
+        let failure = conn
+            .consumer_terminal_failure(handle)
+            .expect("typed failure");
+        assert_eq!(failure.kind, crate::TerminalFailureKind::TopicNotFound);
+        assert!(failure.is_topic_not_found());
+        assert!(conn.consumer_handle_is_terminal(handle));
         assert_eq!(
-            conn.consumer_available_permits(handle),
-            0,
-            "terminal give-up leaves no broker permits"
+            conn.consumer(handle).expect("retained").terminal_failure(),
+            Some(failure)
+        );
+    }
+
+    fn futures_noop_waker() -> std::task::Waker {
+        std::task::Waker::noop().clone()
+    }
+
+    /// Issue #935 (proto unit, consumer): the twin of
+    /// `established_producer_keeps_reattaching_past_max_retries`. A consumer keeps
+    /// re-subscribing past the default budget and is never terminal; a later `Success`
+    /// resets its counter.
+    #[test]
+    fn established_consumer_keeps_resubscribing_past_max_retries() {
+        let (mut conn, handle) = established_consumer(
+            "persistent://public/default/resubscribe-935",
+            crate::OperationRetryConfig::default(),
+        );
+        let mut request_id = detach_established_consumer(&mut conn, handle);
+        for attempt in 1..=(3 * MAX_TRANSIENT_OPEN_RETRIES) {
+            feed_reattach_error(&mut conn, request_id, pb::ServerError::ServiceNotReady);
+            match conn.poll_driver_retry() {
+                Some(crate::DriverRetry::Consumer {
+                    handle: h,
+                    attempts,
+                    ..
+                }) => {
+                    assert_eq!(h, handle);
+                    assert_eq!(attempts, attempt);
+                }
+                other => panic!("rejection {attempt} must arm a retry leg, got {other:?}"),
+            }
+            assert!(!conn.consumer_handle_is_terminal(handle));
+            assert!(
+                !conn
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, ConnectionEvent::SubscribeFailed { .. }))
+            );
+            request_id = conn
+                .retry_consumer_subscribe_if_current(handle, request_id)
+                .expect("the leg re-issues the subscribe");
+            let _ = drain_outbound_commands(&mut conn);
+        }
+        feed_subscribe_success(&mut conn, request_id.0);
+        assert_eq!(conn.consumer_transient_subscribe_attempts(handle), 0);
+        assert_eq!(
+            conn.consumer(handle).expect("slot").handle_state(),
+            crate::HandleState::Ready
         );
     }
 
@@ -15664,6 +16192,8 @@ mod conn_state_tests {
             failed_request_id: RequestId(producer_request_id),
             code: pb::ServerError::ServiceNotReady as i32,
             message: "late retry".to_owned(),
+            attempts: 1,
+            log_escalate: true,
         });
         conn.cancel_producer_open(producer);
         assert!(
@@ -15710,6 +16240,8 @@ mod conn_state_tests {
             failed_request_id: RequestId(consumer_request_id),
             code: pb::ServerError::ServiceNotReady as i32,
             message: "late retry".to_owned(),
+            attempts: 1,
+            log_escalate: true,
         });
         conn.cancel_consumer_subscribe(consumer);
         assert!(
@@ -18546,36 +19078,60 @@ mod conn_state_tests {
         );
     }
 
+    /// Issue #935: `CommandCloseConsumer` with an assigned broker URL — the
+    /// Extensible-Load-Manager shape of a plain unload — re-subscribes an ESTABLISHED
+    /// consumer in place, exactly like `url = None`. Before, it only pushed a
+    /// `ConsumerClosedByBroker` no driver reads and the consumer stayed detached forever.
     #[test]
-    fn topic_migration_close_consumer_does_not_resubscribe_in_place() {
-        // For `assigned_broker_service_url = Some(url)` (PIP-188 topic
-        // migration) the supervised reconnect / migration path on the new URL
-        // owns the re-attach — the proto layer must NOT re-subscribe in place on
-        // this socket, and MUST still surface the `ConsumerClosedByBroker`
-        // event the runtime drives the migration from.
+    fn close_consumer_with_assigned_url_resubscribes_established_consumer_in_place() {
         let (mut conn, handle) = handshake_subscribe_failover();
         let _ = conn.initial_flow(handle, Instant::now());
         let _ = conn.poll_transmit();
 
-        let cmd = pb::BaseCommand {
-            r#type: pb::base_command::Type::CloseConsumer as i32,
-            close_consumer: Some(pb::CommandCloseConsumer {
-                consumer_id: handle.0,
-                request_id: 0,
-                assigned_broker_service_url: Some("pulsar://new-broker:6650".to_owned()),
-                assigned_broker_service_url_tls: None,
-            }),
-            ..Default::default()
-        };
-        let mut buf = bytes::BytesMut::new();
-        encode_command(&mut buf, &cmd).expect("encode CommandCloseConsumer");
-        conn.handle_bytes(Instant::now(), &buf)
-            .expect("handle migration close");
+        conn.handle_bytes(
+            Instant::now(),
+            &close_consumer_frame_with_url(handle, Some("pulsar://new-broker:6650".to_owned())),
+        )
+        .expect("handle assigned-url close");
 
         assert!(
-            drain_command_subscribe_for(&mut conn, handle).is_none(),
-            "topic-migration close (url=Some) must NOT re-subscribe in place"
+            drain_command_subscribe_for(&mut conn, handle).is_some(),
+            "an established consumer re-subscribes in place on an assigned-url close"
         );
+        let saw_close_event = std::iter::from_fn(|| conn.poll_event()).any(|ev| {
+            matches!(ev, ConnectionEvent::ConsumerClosedByBroker { handle: h, .. } if h == handle)
+        });
+        assert!(
+            !saw_close_event,
+            "the in-place re-subscribe is transparent: no ConsumerClosedByBroker"
+        );
+    }
+
+    /// Issue #935: a PROVISIONAL consumer (its first subscribe still in flight) keeps the
+    /// `ConsumerClosedByBroker` event, whose reader is its subscribe waiter.
+    #[test]
+    fn close_consumer_with_assigned_url_still_surfaces_event_for_provisional_consumer() {
+        let mut conn = Connection::new(
+            ConnectionConfig::default(),
+            std::sync::Arc::new(std::time::SystemTime::now),
+        );
+        conn.begin_handshake().expect("handshake");
+        conn.handle_bytes(Instant::now(), &handshake_response_bytes())
+            .expect("handle handshake");
+        while conn.poll_event().is_some() {}
+        let handle = conn.subscribe(SubscribeRequest {
+            topic: "persistent://public/default/provisional-935".to_owned(),
+            subscription: "provisional".to_owned(),
+            sub_type: pb::command_subscribe::SubType::Exclusive,
+            ..Default::default()
+        });
+        let _ = drain_outbound_commands(&mut conn);
+        conn.handle_bytes(
+            Instant::now(),
+            &close_consumer_frame_with_url(handle, Some("pulsar://new-broker:6650".to_owned())),
+        )
+        .expect("handle assigned-url close");
+        assert!(drain_command_subscribe_for(&mut conn, handle).is_none());
         let saw_close_event = std::iter::from_fn(|| conn.poll_event()).any(|ev| {
             matches!(
                 ev,
@@ -18585,10 +19141,51 @@ mod conn_state_tests {
                 } if h == handle
             )
         });
-        assert!(
-            saw_close_event,
-            "topic-migration close must surface ConsumerClosedByBroker for the migration path"
+        assert!(saw_close_event);
+    }
+
+    /// Issue #935: a broker close carrying an assigned URL makes the FIRST retry leg after a
+    /// rejected in-place re-attach immediate (Java's 0 ms reconnect); the flag is one-shot.
+    #[test]
+    fn close_with_assigned_url_makes_the_first_reattach_leg_immediate() {
+        let (mut conn, handle) = established_producer(
+            "persistent://public/default/immediate-935",
+            crate::OperationRetryConfig::default(),
         );
+        let request_id = RequestId(conn.peek_next_request_id_for_test());
+        conn.handle_bytes(
+            Instant::now(),
+            &close_producer_frame(handle, Some("pulsar://other-broker:6650".to_owned())),
+        )
+        .expect("handle assigned-url close");
+        let _ = drain_outbound_commands(&mut conn);
+        feed_reattach_error(&mut conn, request_id, pb::ServerError::ServiceNotReady);
+        let target = ReattachTarget::Producer(handle);
+        assert_eq!(conn.reattach_delay(target), Duration::ZERO);
+        let normal = conn.reattach_delay(target);
+        assert_eq!(
+            normal,
+            conn.operation_retry_config()
+                .delay_for_reattach(1, handle.0),
+            "the flag is one-shot"
+        );
+        assert!(normal > Duration::ZERO);
+
+        let (mut conn, consumer) = established_consumer(
+            "persistent://public/default/immediate-935-consumer",
+            crate::OperationRetryConfig::default(),
+        );
+        let request_id = RequestId(conn.peek_next_request_id_for_test());
+        conn.handle_bytes(
+            Instant::now(),
+            &close_consumer_frame_with_url(consumer, Some("pulsar://other-broker:6650".to_owned())),
+        )
+        .expect("handle assigned-url close");
+        let _ = drain_outbound_commands(&mut conn);
+        feed_reattach_error(&mut conn, request_id, pb::ServerError::ServiceNotReady);
+        let target = ReattachTarget::Consumer(consumer);
+        assert_eq!(conn.reattach_delay(target), Duration::ZERO);
+        assert!(conn.reattach_delay(target) > Duration::ZERO);
     }
 
     // -------------------------------------------------------------------
@@ -21841,6 +22438,7 @@ mod conn_state_tests {
                     failed_request_id,
                     code,
                     ref message,
+                    ..
                 }) if retry_handle == handle
                     && failed_request_id == RequestId(reattach_rid)
                     && code == PRODUCER_OPEN_TIMEOUT_CODE
@@ -21889,19 +22487,44 @@ mod conn_state_tests {
         );
     }
 
-    /// #887: once the configured `OperationRetryConfig` refuses another re-issue, the
-    /// expiry terminalizes through the existing `fail_producer_open_with_broker_error`
-    /// path instead of arming a leg nobody would honour — the parked publishes resolve
-    /// `Err` rather than hanging until their own `send_timeout`.
+    /// Issue #935: by default an unanswered established re-attach keeps re-issuing, even
+    /// with `max_retries = Some(0)` (which now bounds only provisional opens).
     #[test]
-    fn pending_producer_open_terminalizes_once_the_retry_budget_is_exhausted() {
+    fn pending_producer_open_expiry_keeps_retrying_by_default() {
         let (mut conn, handle) = open_deadline_connection(
-            "persistent://public/default/open-deadline-887-exhausted",
+            "persistent://public/default/open-deadline-935-default",
             crate::OperationRetryConfig {
                 max_retries: Some(0),
                 ..crate::OperationRetryConfig::default()
             },
         );
+        let t0 = Instant::now();
+        let reattach_rid = conn.peek_next_request_id_for_test();
+        conn.handle_bytes(t0, &close_producer_frame(handle, None))
+            .expect("handle CommandCloseProducer");
+        let _ = drain_outbound_commands(&mut conn);
+        while conn.poll_event().is_some() {}
+        conn.handle_timeout(crate::time::deadline_with_clamp(t0, OPEN_DEADLINE_TIMEOUT));
+        assert!(matches!(
+            conn.poll_driver_retry(),
+            Some(crate::DriverRetry::Producer { handle: h, failed_request_id, .. })
+                if h == handle && failed_request_id == RequestId(reattach_rid)
+        ));
+        assert!(conn.producer(handle).is_some(), "the slot is retained");
+    }
+
+    /// #887 + #935: once the opt-in `established_reattach_limit` refuses another re-issue,
+    /// the expiry terminalizes through the policy point instead of arming a leg nobody
+    /// would honour — the parked publishes resolve `Err` rather than hanging until their own
+    /// `send_timeout`.
+    #[test]
+    fn pending_producer_open_terminalizes_once_the_established_reattach_limit_is_exhausted() {
+        let (mut conn, handle) = open_deadline_connection(
+            "persistent://public/default/open-deadline-887-exhausted",
+            crate::OperationRetryConfig::default(),
+        );
+        conn.set_established_reattach_limit(Some(0));
+        let slot = conn.producer(handle).expect("slot").clone();
 
         let t0 = Instant::now();
         let reattach_rid = conn.peek_next_request_id_for_test();
@@ -21945,6 +22568,14 @@ mod conn_state_tests {
             )),
             "the terminal disposition reaches a future parked on the event stream, under a \
              message distinct from the `send timeout` sentinel"
+        );
+        assert_eq!(
+            slot.terminal_failure(),
+            Some(crate::TerminalFailure::new(
+                crate::TerminalFailureKind::ReattachLimitExceeded,
+                PRODUCER_OPEN_TIMEOUT_CODE,
+                PRODUCER_OPEN_TIMEOUT_MESSAGE,
+            ))
         );
         assert_eq!(
             conn.poll_timeout(),
@@ -26746,6 +27377,8 @@ mod otel_property_round_trip_tests {
             failed_request_id: RequestId(9),
             code: pb::ServerError::ServiceNotReady as i32,
             message: "retry".to_owned(),
+            attempts: 1,
+            log_escalate: true,
         });
 
         assert!(matches!(
@@ -26781,6 +27414,8 @@ mod otel_property_round_trip_tests {
             failed_request_id: RequestId(9),
             code: pb::ServerError::ServiceNotReady as i32,
             message: "retry".to_owned(),
+            attempts: 1,
+            log_escalate: true,
         });
 
         assert!(matches!(
@@ -26809,6 +27444,8 @@ mod otel_property_round_trip_tests {
                 failed_request_id: request_id,
                 code: pb::ServerError::ServiceNotReady as i32,
                 message: "retry".to_owned(),
+                attempts: 1,
+                log_escalate: true,
             });
         }
 

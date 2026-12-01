@@ -317,14 +317,40 @@ impl<P: crate::ProducerApi> PartitionedProducer<P> {
     /// — the id has a `partition` filled in by the broker).
     ///
     /// # Errors
-    /// - [`PulsarError::Other`] (stringified from the runtime's `ProducerApi::Error`) on wire
-    ///   failure.
+    /// - [`PulsarError::Terminated`] when the broker terminally failed the chosen partition's
+    ///   producer (issue #935).
+    /// - [`PulsarError::Other`] (stringified from the runtime's `ProducerApi::Error`) on any other
+    ///   wire failure.
     pub async fn send(&self, msg: OutgoingMessage) -> Result<MessageId, PulsarError> {
         let idx = self.pick_partition(&msg);
         let producer = &self.partitions[idx];
         crate::ProducerApi::send(producer, msg)
             .await
-            .map_err(|err| PulsarError::Other(format!("send: {err}")))
+            .map_err(|err| crate::engine::producer_send_error(producer, &err))
+    }
+
+    /// `true` once the broker terminally failed any partition's producer (issue #935).
+    #[must_use]
+    pub fn is_terminal(&self) -> bool {
+        self.partitions.iter().any(crate::ProducerApi::is_terminal)
+    }
+
+    /// The typed terminal failure of the first terminally failed partition, if any
+    /// (issue #935).
+    #[must_use]
+    pub fn terminal_failure(&self) -> Option<crate::TerminalFailure> {
+        self.partitions
+            .iter()
+            .find_map(crate::ProducerApi::terminal_failure)
+    }
+
+    /// `(topic, state)` of every partition's producer, in partition order (issue #935).
+    #[must_use]
+    pub fn partition_states(&self) -> Vec<(String, crate::HandleState)> {
+        self.partitions
+            .iter()
+            .map(|p| (crate::ProducerApi::topic(p), crate::ProducerApi::state(p)))
+            .collect()
     }
 
     /// Start a Java-symmetric `MessageBuilder` chain that ends with `.send().await`. The

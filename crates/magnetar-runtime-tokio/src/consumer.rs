@@ -230,7 +230,8 @@ impl Consumer {
         self.slot.state.lock().closed
     }
 
-    /// `true` once [`Self::receive`] can only resolve `Err(ClientError::Closed)` on an empty queue:
+    /// `true` once [`Self::receive`] can only resolve `Err` (`ClientError::Closed`, or
+    /// `ClientError::Terminated` for a broker-terminal consumer) on an empty queue:
     /// the very predicate the receive future gates on, so `false` means a failed `receive()` was
     /// an error about one message (a decrypt or decompress failure under the default
     /// `CryptoFailureAction::Fail`) and the next `receive()` can still succeed.
@@ -250,6 +251,24 @@ impl Consumer {
             .lock()
             .consumer_handle_is_terminal(self.handle);
         handle_terminal || self.shared.is_no_driver()
+    }
+
+    /// The typed reason the broker terminally failed this consumer (issue #935), or `None`.
+    /// Once the queue is drained, `receive()` resolves [`ClientError::Terminated`] with it.
+    ///
+    /// Per-slot read — does NOT take the global Connection mutex.
+    #[must_use]
+    pub fn terminal_failure(&self) -> Option<magnetar_proto::TerminalFailure> {
+        self.slot.terminal_failure()
+    }
+
+    /// Lifecycle state of this consumer (issue #935): ready, re-subscribing (with the attempt
+    /// count and last broker error), terminated, or closed.
+    ///
+    /// Per-slot read — does NOT take the global Connection mutex.
+    #[must_use]
+    pub fn state(&self) -> magnetar_proto::HandleState {
+        self.slot.handle_state()
     }
 
     /// PIP-180 / ADR-0033: pre-populate shadow-topic metadata so the receive
@@ -1939,7 +1958,7 @@ impl Future for ReceiveFut {
                     if let Some(old_key) = this.slab_key.take() {
                         conn.cancel_consumer_receive_waker(handle, old_key);
                     }
-                    return Poll::Ready(Err(ClientError::Closed));
+                    return Poll::Ready(Err(terminal_receive_error(&conn, handle)));
                 }
                 // Install (or refresh) our per-consumer waker slab slot so the
                 // state machine wakes us when a new `CommandMessage` arrives.
@@ -2209,7 +2228,7 @@ impl Future for ActiveChangeFut {
             if let Some(old_key) = this.slab_key.take() {
                 conn.cancel_consumer_active_change_waker(handle, old_key);
             }
-            return Poll::Ready(Err(ClientError::Closed));
+            return Poll::Ready(Err(terminal_receive_error(&conn, handle)));
         }
         // Refresh the slab registration so the current task is the one woken.
         if let Some(old_key) = this.slab_key.take() {
@@ -2374,6 +2393,17 @@ impl Drop for ConsumerCloseFut {
 fn message_id_greater(lhs: &MessageId, rhs: &MessageId) -> bool {
     (lhs.ledger_id, lhs.entry_id, lhs.partition, lhs.batch_index)
         > (rhs.ledger_id, rhs.entry_id, rhs.partition, rhs.batch_index)
+}
+
+/// The error a receive-side future resolves once the consumer is terminal (issue #935): the
+/// typed broker failure when one was recorded, otherwise `Closed` (a user close or a
+/// connection gone for good).
+fn terminal_receive_error(
+    conn: &magnetar_proto::Connection,
+    handle: magnetar_proto::ConsumerHandle,
+) -> ClientError {
+    conn.consumer_terminal_failure(handle)
+        .map_or(ClientError::Closed, ClientError::Terminated)
 }
 
 #[cfg(test)]

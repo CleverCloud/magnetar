@@ -518,7 +518,8 @@ async fn tokio_trace() -> Vec<String> {
         } => Some((*current, *limit, *requested)),
         _ => None,
     };
-    let rejected = |err: &ClientError| matches!(err, ClientError::Protocol(_));
+    // Issue #935: a send on a user-closed producer resolves `Closed` on both engines.
+    let rejected = |err: &ClientError| matches!(err, ClientError::Closed);
     scenario!(connect, exceeded, rejected)
 }
 
@@ -547,7 +548,8 @@ async fn moonpool_trace() -> Vec<String> {
         }) => Some((*current, *limit, *requested)),
         _ => None,
     };
-    let rejected = |err: &ClientError| matches!(err, ClientError::Other(message) if message.starts_with("send:"));
+    // Issue #935: a send on a user-closed producer resolves `Closed` on both engines.
+    let rejected = |err: &ClientError| matches!(err, ClientError::Closed);
     scenario!(connect, exceeded, rejected)
 }
 

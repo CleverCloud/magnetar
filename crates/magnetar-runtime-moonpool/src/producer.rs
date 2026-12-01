@@ -242,11 +242,47 @@ impl<P: Providers> Producer<P> {
         self.slot.state.lock().closed
     }
 
-    /// `true` while the broker connection is up. Mirrors Java
-    /// `Producer#isConnected`.
+    /// `true` while the underlying broker connection is up. Connection-level: the producer
+    /// lives on the shared client connection, so a producer detached by a bundle unload on a
+    /// live connection still reports `true` (ADR-0110). Java `Producer#isConnected` is
+    /// per-producer; its equivalent here is [`Self::is_ready`], and [`Self::state`] reports
+    /// the full per-producer lifecycle.
     #[must_use]
     pub fn is_connected(&self) -> bool {
         self.shared.inner.lock().is_connected()
+    }
+
+    /// `true` once this producer can never send again because of the broker or the
+    /// connection: the broker terminally failed it (see [`Self::terminal_failure`]) or the
+    /// connection is gone for good with no driver. A user close is reported by
+    /// [`Self::is_closed`] instead. 1:1 with the tokio engine.
+    ///
+    /// Per-slot read — does NOT take the global Connection mutex.
+    #[must_use]
+    pub fn is_terminal(&self) -> bool {
+        self.slot.terminal_failure().is_some()
+            || self
+                .shared
+                .no_driver
+                .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The typed reason the broker terminally failed this producer (issue #935), or `None`.
+    /// Every send on a terminated producer resolves [`ClientError::Terminated`] with it.
+    ///
+    /// Per-slot read — does NOT take the global Connection mutex.
+    #[must_use]
+    pub fn terminal_failure(&self) -> Option<magnetar_proto::TerminalFailure> {
+        self.slot.terminal_failure()
+    }
+
+    /// Lifecycle state of this producer (issue #935): ready, re-attaching (with the attempt
+    /// count and last broker error), terminated, or closed.
+    ///
+    /// Per-slot read — does NOT take the global Connection mutex.
+    #[must_use]
+    pub fn state(&self) -> magnetar_proto::HandleState {
+        self.slot.handle_state()
     }
 
     /// `true` only when the connection is up and this producer's own broker
@@ -491,6 +527,7 @@ impl<P: Providers> Producer<P> {
                     publish_time_ms,
                     bytes: payload_len,
                     waiter: None,
+                    slot: self.slot.clone(),
                 },
             },
         }
@@ -565,7 +602,7 @@ impl<P: Providers> Producer<P> {
         let now = self.shared.now_instant();
         let result = self
             .slot
-            .queue_send_reserved(msg, reservation, publish_time_ms, now);
+            .try_queue_send_reserved(msg, reservation, publish_time_ms, now);
 
         // Wake the driver so it can drain the freshly-queued frame.
         self.shared.driver_waker.notify_one();
@@ -588,7 +625,10 @@ impl<P: Providers> Producer<P> {
                 SendFut {
                     shared: self.shared.clone(),
                     handle: self.handle,
-                    state: SendState::Pending { sequence_id: seq },
+                    state: SendState::Pending {
+                        sequence_id: seq,
+                        slot: self.slot.clone(),
+                    },
                 }
             }
             Err(err) => {
@@ -597,29 +637,12 @@ impl<P: Providers> Producer<P> {
                 // Expected anomaly surfaced as `Err` to the caller —
                 // `debug!` per ADR-0054 §2.1.
                 tracing::debug!(error = %err, "send rejected by producer state machine");
-                // ADR-0059: `fail_all_pending` flips the
-                // per-slot `closed` flag on a terminal drop, so a send issued
-                // AFTER a plain connection went terminal fast-fails here. The
-                // proto-layer `ProducerSlot::queue_send` collapses the inner
-                // `ProducerError::Closed` into an opaque
-                // `ProtocolError::InvariantViolation`, so we cannot pattern
-                // match the cause — but the `no_driver` latch IS the cause
-                // signal: it is set ONLY on a terminal drop (the same event
-                // that closed the slot). When it is set, map the rejection to
-                // `PeerClosed` (the terminal-outcome category); otherwise the
-                // rejection is a genuine protocol-state error and keeps the
-                // generic mapping. A user-initiated `producer.close()` consumes
-                // the `Producer`, so no further `send` reaches this arm on that
-                // path. 1:1 with the tokio engine.
-                let error = if self
-                    .shared
-                    .no_driver
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                {
-                    ClientError::PeerClosed
-                } else {
-                    ClientError::Other(format!("send: {err}"))
-                };
+                // Issue #935: map the rejection by its cause, in a fixed order shared with
+                // the reserving path and the tokio engine — a broker-terminal slot, then a
+                // driver-less connection (ADR-0059's `no_driver` latch, set only on a terminal
+                // drop that also closed the slot), then a user-closed clone. Anything else is
+                // a per-message rejection (e.g. message too large).
+                let error = rejected_send_error(&self.shared, &self.slot, &err);
                 SendFut {
                     shared: self.shared.clone(),
                     handle: self.handle,
@@ -1032,6 +1055,8 @@ enum SendState {
     Completed,
     Pending {
         sequence_id: SequenceId,
+        /// The producer slot, to type a terminal outcome (issue #935).
+        slot: Arc<magnetar_proto::ProducerSlot>,
     },
     /// `send()` returned an error synchronously (e.g. producer not yet
     /// open, compression not wired). We surface it on the first `poll`.
@@ -1050,12 +1075,14 @@ enum SendState {
         publish_time_ms: u64,
         bytes: u64,
         waiter: Option<magnetar_proto::MemoryWaiterId>,
+        /// The producer slot, to map a rejection by its cause (issue #935).
+        slot: Arc<magnetar_proto::ProducerSlot>,
     },
 }
 
 impl Drop for SendFut {
     fn drop(&mut self) {
-        if let SendState::Pending { sequence_id } = self.state {
+        if let SendState::Pending { sequence_id, .. } = self.state {
             self.shared
                 .inner
                 .lock()
@@ -1102,26 +1129,31 @@ impl Future for SendFut {
             if let SendState::Reserving {
                 msg,
                 publish_time_ms,
+                slot,
                 ..
             } = reserved
             {
-                let result = {
-                    // ADR-0011 — invariant #3. Engine-provided monotonic
-                    // clock so `Reserving → Pending` transitions stamp
-                    // deterministic Instants into the proto state machine.
-                    let now = shared.now_instant();
-                    let mut conn = shared.inner.lock();
-                    conn.send_reserved(handle, *msg, reservation, publish_time_ms, now)
-                };
+                // ADR-0011 — invariant #3. Engine-provided monotonic clock so
+                // `Reserving → Pending` transitions stamp deterministic Instants into the
+                // proto state machine. The same per-slot hot path as
+                // `Producer::queue_send` (ADR-0038), so a rejection keeps its typed cause
+                // and maps exactly like the fast path (issue #935). Mirror of tokio.
+                let now = shared.now_instant();
+                let result = slot.try_queue_send_reserved(*msg, reservation, publish_time_ms, now);
                 shared.driver_waker.notify_one();
                 match result {
                     // Fall through to the normal match so we attempt to
                     // take the outcome immediately.
-                    Ok(seq) => self.state = SendState::Pending { sequence_id: seq },
+                    Ok(seq) => {
+                        self.state = SendState::Pending {
+                            sequence_id: seq,
+                            slot,
+                        };
+                    }
                     // The state machine rejected the send and released the
-                    // reservation.
+                    // reservation. Mapped by cause exactly like the fast path (issue #935).
                     Err(err) => {
-                        return Poll::Ready(Err(ClientError::Other(format!("send: {err}"))));
+                        return Poll::Ready(Err(rejected_send_error(&shared, &slot, &err)));
                     }
                 }
             }
@@ -1134,13 +1166,14 @@ impl Future for SendFut {
                     .unwrap_or_else(|| ClientError::Other("send future polled after error".into()));
                 Poll::Ready(Err(err))
             }
-            SendState::Pending { sequence_id } => {
+            SendState::Pending { sequence_id, slot } => {
                 let key = PendingOpKey::Send(handle, *sequence_id);
+                let slot = slot.clone();
                 let mut conn = shared.inner.lock();
                 if let Some(outcome) = conn.take_outcome(key) {
                     drop(conn);
                     self.state = SendState::Completed;
-                    Poll::Ready(translate_send_outcome(outcome))
+                    Poll::Ready(translate_send_outcome(outcome, &slot))
                 } else {
                     conn.register_waker(key, cx.waker().clone());
                     Poll::Pending
@@ -1154,11 +1187,43 @@ impl Future for SendFut {
     }
 }
 
-fn translate_send_outcome(outcome: OpOutcome) -> Result<MessageId, ClientError> {
+/// Map a synchronous send rejection by its cause (issue #935): a broker-terminal slot
+/// surfaces its typed failure, a driver-less connection `PeerClosed` (ADR-0059), a
+/// user-closed producer `Closed`; any other rejection concerns the message itself (e.g. too
+/// large with chunking disabled) and is `Other("send: …")`. Shared by the fast path and the
+/// memory-reserving path so one condition has one error shape.
+/// 1:1 with the tokio engine.
+///
+/// Takes only the per-slot mutex, never the global one (ADR-0038).
+fn rejected_send_error(
+    shared: &ConnectionShared,
+    slot: &magnetar_proto::ProducerSlot,
+    err: &magnetar_proto::ProducerError,
+) -> ClientError {
+    if let Some(failure) = slot.terminal_failure() {
+        return ClientError::Terminated(failure);
+    }
+    if shared.no_driver.load(std::sync::atomic::Ordering::SeqCst) {
+        return ClientError::PeerClosed;
+    }
+    match err {
+        magnetar_proto::ProducerError::Closed => ClientError::Closed,
+        other => ClientError::Other(format!("send: {other}")),
+    }
+}
+
+fn translate_send_outcome(
+    outcome: OpOutcome,
+    slot: &magnetar_proto::ProducerSlot,
+) -> Result<MessageId, ClientError> {
     match outcome {
         OpOutcome::SendReceipt { message_id, .. } => Ok(message_id),
         OpOutcome::SendError { code, message, .. } => Err(ClientError::Broker { code, message }),
-        OpOutcome::Terminal { .. } => Err(ClientError::PeerClosed),
+        // Issue #935: a broker-terminalized producer types the drained send; a
+        // connection-level terminal drop stays `PeerClosed`.
+        OpOutcome::Terminal { .. } => Err(slot
+            .terminal_failure()
+            .map_or(ClientError::PeerClosed, ClientError::Terminated)),
         other => Err(ClientError::Other(format!(
             "unexpected send outcome: {other:?}"
         ))),
@@ -1493,7 +1558,7 @@ mod tests {
             source_message_id: None,
         });
         let sequence_id = match &future.state {
-            super::SendState::Pending { sequence_id } => *sequence_id,
+            super::SendState::Pending { sequence_id, .. } => *sequence_id,
             _ => panic!("send must be pending"),
         };
         drop(future);
@@ -1546,7 +1611,7 @@ mod tests {
             source_message_id: None,
         });
         let sequence_id = match &future.state {
-            super::SendState::Pending { sequence_id } => *sequence_id,
+            super::SendState::Pending { sequence_id, .. } => *sequence_id,
             _ => panic!("pending"),
         };
         let receipt = pb::BaseCommand {
@@ -2507,12 +2572,12 @@ mod tests {
         assert_eq!(producer.pending_count(), 1);
     }
 
-    /// `ProducerBlock`: when `conn.send` errors after a successful memory
-    /// reservation, [`SendFut::poll`] must release the reservation and
-    /// surface a [`ClientError::Other`] (the `Err` arm of the inner
-    /// `match result {}`). We force the error by sending against an
-    /// unregistered [`ProducerHandle`] — the proto layer rejects with
-    /// `ProtocolError::InvariantViolation("unknown producer handle")`.
+    /// `ProducerBlock`: when the per-slot queue rejects a publish after a
+    /// successful memory reservation, [`SendFut::poll`] must release the
+    /// reservation and surface a [`ClientError::Other`] (the `Err` arm of the
+    /// inner `match result {}`). We force the error with a stub slot whose
+    /// `max_message_size` is 0, so the 3-byte payload is too large. Mirrors
+    /// the tokio engine's unit test of the same name (issue #935).
     #[tokio::test(flavor = "current_thread")]
     async fn producer_block_send_error_releases_reservation() {
         use std::future::Future as _;
@@ -2562,14 +2627,14 @@ mod tests {
         assert_eq!(shared.memory_limit.parked_waiters(), 1);
 
         // Release the seed so the next poll reserves AND lands the
-        // synchronous `conn.send_reserved` error.
+        // synchronous per-slot rejection.
         drop(seed);
         let outcome = Pin::new(&mut fut).poll(&mut cx);
         match outcome {
             Poll::Ready(Err(ClientError::Other(msg))) => {
                 assert!(
-                    msg.contains("send:"),
-                    "expected `send:` error prefix, got {msg:?}",
+                    msg.starts_with("send: message is too large"),
+                    "expected the typed too-large rejection, got {msg:?}",
                 );
             }
             other => panic!("expected Ready(Err(Other(...))), got {other:?}"),

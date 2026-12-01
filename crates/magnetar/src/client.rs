@@ -18,9 +18,10 @@ type Result<T, E = PulsarError> = std::result::Result<T, E>;
 /// Top-level errors surfaced by the façade.
 #[derive(Debug, thiserror::Error)]
 pub enum PulsarError {
-    /// Underlying tokio engine error.
+    /// Underlying tokio engine error. A broker-terminal
+    /// [`ClientError::Terminated`] converts to [`Self::Terminated`] instead (issue #935).
     #[error("client error: {0}")]
-    Client(#[from] ClientError),
+    Client(#[source] ClientError),
     /// Configuration error before any I/O happened.
     #[error("configuration error: {0}")]
     Config(String),
@@ -39,6 +40,31 @@ pub enum PulsarError {
     #[cfg(feature = "scalable-topics")]
     #[error(transparent)]
     StreamConsumer(#[from] crate::scalable::StreamConsumerError),
+    /// The broker terminally failed the producer or consumer (issue #935, ADR-0157): its
+    /// topic was deleted or terminated, the producer was fenced, or the opt-in
+    /// `established_reattach_limit` was exhausted. The handle will not recover; recreate it.
+    #[error("handle terminated by broker: {0}")]
+    Terminated(magnetar_proto::TerminalFailure),
+}
+
+impl PulsarError {
+    /// Lift a tokio engine error into the façade error, keeping a broker-terminal failure
+    /// typed (issue #935) instead of nesting it under [`Self::Client`].
+    #[must_use]
+    pub fn from_client(err: ClientError) -> Self {
+        match err {
+            ClientError::Terminated(failure) => Self::Terminated(failure),
+            other => Self::Client(other),
+        }
+    }
+}
+
+/// Every `?` on a tokio engine error goes through [`PulsarError::from_client`], so a
+/// broker-terminal failure has one typed shape on every façade path (issue #935).
+impl From<ClientError> for PulsarError {
+    fn from(err: ClientError) -> Self {
+        Self::from_client(err)
+    }
 }
 
 /// Convenience alias for outgoing application messages.
@@ -270,7 +296,8 @@ pub trait ProducerInterceptor: Send + Sync + std::fmt::Debug {
 /// # Errors
 ///
 /// Propagates the producer's error wrapped in [`PulsarError::Client`] after notifying
-/// the chain.
+/// the chain — or [`PulsarError::Terminated`] when the broker terminally failed the producer
+/// (issue #935).
 pub async fn send_with_interceptors(
     producer: &magnetar_runtime_tokio::Producer,
     mut msg: OutgoingMessage,
@@ -286,8 +313,10 @@ pub async fn send_with_interceptors(
     }
     crate::inject_otel_context(&mut msg.properties);
     let snapshot = msg.clone();
-    let mapped: Result<magnetar_proto::MessageId, PulsarError> =
-        producer.send(msg.into()).await.map_err(PulsarError::Client);
+    let mapped: Result<magnetar_proto::MessageId, PulsarError> = producer
+        .send(msg.into())
+        .await
+        .map_err(PulsarError::from_client);
     for i in &eligible {
         let outcome: Result<magnetar_proto::MessageId, &PulsarError> = match &mapped {
             Ok(id) => Ok(*id),
@@ -344,12 +373,13 @@ pub trait ConsumerInterceptor: Send + Sync + std::fmt::Debug {
 ///
 /// # Errors
 ///
-/// Propagates the underlying receive error wrapped in [`PulsarError::Client`].
+/// Propagates the underlying receive error wrapped in [`PulsarError::Client`] — or
+/// [`PulsarError::Terminated`] when the broker terminally failed the consumer (issue #935).
 pub async fn receive_with_interceptors(
     consumer: &magnetar_runtime_tokio::Consumer,
     interceptors: &[std::sync::Arc<dyn ConsumerInterceptor>],
 ) -> Result<IncomingMessage, PulsarError> {
-    let raw = consumer.receive().await.map_err(PulsarError::Client)?;
+    let raw = consumer.receive().await.map_err(PulsarError::from_client)?;
     let mut msg: IncomingMessage = raw.into();
     for i in interceptors {
         i.before_consume(&mut msg);
@@ -813,6 +843,14 @@ impl PulsarClient<crate::TokioEngine> {
     /// `partitioned_topic_metadata` without going through a builder.
     pub(crate) fn runtime_client(&self) -> &Client {
         &self.inner
+    }
+
+    /// Borrow the bootstrap connection's shared state. Mostly useful for tests and
+    /// instrumentation; 1:1 with the moonpool façade's `PulsarClient::shared`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn shared(&self) -> &std::sync::Arc<magnetar_runtime_tokio::ConnectionShared> {
+        self.inner.shared()
     }
 
     /// Start building a client. Returns a tokio-engine

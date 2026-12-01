@@ -289,8 +289,10 @@ pub trait ProducerApi: 'static + Send + Sync {
     /// `true` once the producer has entered a terminal state.
     fn is_closed(&self) -> bool;
 
-    /// `true` while the broker connection is up. Mirrors Java
-    /// `Producer#isConnected`.
+    /// `true` while the underlying broker connection is up. Connection-level: a producer
+    /// detached by a bundle unload on a live connection still reports `true`. Java
+    /// `Producer#isConnected` is per-producer; its equivalent is [`Self::is_ready`], and
+    /// [`Self::state`] reports the full per-producer lifecycle.
     fn is_connected(&self) -> bool;
 
     /// `true` only while this producer's broker attachment can drain sends on
@@ -301,6 +303,28 @@ pub trait ProducerApi: 'static + Send + Sync {
     /// readiness, preserving existing external `ProducerApi` implementations.
     fn is_ready(&self) -> bool {
         self.is_connected()
+    }
+
+    /// The typed reason the broker terminally failed this producer (issue #935): a deleted
+    /// or terminated topic, a fenced producer, or an exhausted opt-in
+    /// `established_reattach_limit`. `None` while the producer is usable, re-attaching or
+    /// user-closed. The default reports `None`, for custom engines that never terminalize.
+    fn terminal_failure(&self) -> Option<magnetar_proto::TerminalFailure> {
+        None
+    }
+
+    /// `true` once the broker terminally failed this producer (see
+    /// [`Self::terminal_failure`]). Every later send fails with that cause; recreate the
+    /// producer.
+    fn is_terminal(&self) -> bool {
+        self.terminal_failure().is_some()
+    }
+
+    /// Lifecycle state of this producer (issue #935). The default derives it from
+    /// [`Self::terminal_failure`], [`Self::is_closed`] and [`Self::is_ready`]; the built-in
+    /// engines also report the re-attach attempt count and last broker error.
+    fn state(&self) -> magnetar_proto::HandleState {
+        derived_handle_state(self.terminal_failure(), self.is_closed(), self.is_ready())
     }
 
     /// Topic this producer publishes to.
@@ -384,6 +408,53 @@ pub trait ProducerApi: 'static + Send + Sync {
 
     /// Sum of payload bytes currently buffered in the batch container.
     fn batch_bytes(&self) -> usize;
+}
+
+/// The coarse [`magnetar_proto::HandleState`] the provided `ProducerApi::state` /
+/// `ConsumerApi::state` derive for a custom engine that reports no richer state (issue #935).
+#[cfg(feature = "tokio")]
+fn derived_handle_state(
+    terminal_failure: Option<magnetar_proto::TerminalFailure>,
+    closed: bool,
+    attached: bool,
+) -> magnetar_proto::HandleState {
+    match terminal_failure {
+        Some(failure) => magnetar_proto::HandleState::Terminated(failure),
+        None if closed => magnetar_proto::HandleState::Closed,
+        None if attached => magnetar_proto::HandleState::Ready,
+        None => magnetar_proto::HandleState::Reattaching {
+            attempts: 0,
+            last_error: None,
+        },
+    }
+}
+
+/// Map a failed send through `producer` to the façade error (issue #935): the typed
+/// [`crate::PulsarError::Terminated`] when the broker terminally failed the producer, the
+/// stringified engine error otherwise.
+#[cfg(feature = "tokio")]
+pub(crate) fn producer_send_error<P: ProducerApi>(
+    producer: &P,
+    err: &P::Error,
+) -> crate::PulsarError {
+    match producer.terminal_failure() {
+        Some(failure) => crate::PulsarError::Terminated(failure),
+        None => crate::PulsarError::Other(format!("send: {err}")),
+    }
+}
+
+/// The façade error of a wrapper consumer's failed child `receive()` (issue #935): the typed
+/// [`crate::PulsarError::Terminated`] when the broker terminally failed that child, the
+/// caller's `untyped` description otherwise.
+#[cfg(feature = "tokio")]
+pub(crate) fn consumer_receive_error<C: ConsumerApi>(
+    consumer: &C,
+    untyped: String,
+) -> crate::PulsarError {
+    match consumer.terminal_failure() {
+        Some(failure) => crate::PulsarError::Terminated(failure),
+        None => crate::PulsarError::Other(untyped),
+    }
 }
 
 /// Pulsar consumer wire surface — implemented by each runtime on its
@@ -506,8 +577,29 @@ pub trait ConsumerApi: 'static + Send + Sync {
     /// succeed. The push-delivery loops key their exit on this, not on the error alone.
     fn is_terminal(&self) -> bool;
 
-    /// `true` while the broker connection is up. Mirrors Java
-    /// `Consumer#isConnected`.
+    /// The typed reason the broker terminally failed this consumer (issue #935): a deleted
+    /// topic or an exhausted opt-in `established_reattach_limit`. `None` while the consumer
+    /// is usable, re-subscribing or user-closed. The default reports `None`, for custom
+    /// engines that never terminalize.
+    fn terminal_failure(&self) -> Option<magnetar_proto::TerminalFailure> {
+        None
+    }
+
+    /// Lifecycle state of this consumer (issue #935). The default derives it from
+    /// [`Self::terminal_failure`], [`Self::is_closed`] and [`Self::is_connected`]; the
+    /// built-in engines also report the re-subscribe attempt count and last broker error.
+    fn state(&self) -> magnetar_proto::HandleState {
+        derived_handle_state(
+            self.terminal_failure(),
+            self.is_closed(),
+            self.is_connected(),
+        )
+    }
+
+    /// `true` while the underlying broker connection is up. Connection-level: a consumer
+    /// detached by a bundle unload on a live connection still reports `true`. Java
+    /// `Consumer#isConnected` is per-consumer; use [`Self::state`] for the per-consumer
+    /// lifecycle.
     fn is_connected(&self) -> bool;
 
     /// Cumulative consumer-side counters. Mirrors Java

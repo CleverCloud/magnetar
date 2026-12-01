@@ -15,7 +15,9 @@ use bytes::Bytes;
 use crate::event::LookupOutcome;
 use crate::pb;
 use crate::txn::{TxnError, TxnId, TxnState};
-use crate::types::{CompressionKind, MessageId, ProducerHandle, RequestId, SequenceId};
+use crate::types::{
+    CompressionKind, ConsumerHandle, MessageId, ProducerHandle, RequestId, SequenceId,
+};
 
 /// Handshake state — modelled after `HandlerState`.
 ///
@@ -1266,4 +1268,45 @@ pub enum SeekTarget {
     MessageIdData(pb::MessageIdData),
     /// Seek to a specific publish timestamp (ms since UNIX epoch).
     PublishTime(u64),
+}
+
+/// The established handle a re-attach failure belongs to (issue #935, ADR-0157).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReattachTarget {
+    /// An established producer.
+    Producer(ProducerHandle),
+    /// An established consumer.
+    Consumer(ConsumerHandle),
+}
+
+/// Where an established re-attach failure came from (issue #935, ADR-0157).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReattachFailureSource {
+    /// The broker answered the re-attach `CommandProducer` / `CommandSubscribe` with a
+    /// `CommandError`.
+    OpenError,
+    /// The re-attach `CommandProducer` was not answered within `operation_timeout`
+    /// (ADR-0125).
+    OpenTimeout,
+    /// The retry leg's lookup or routing step failed. The running leg owns the next
+    /// attempt, so a `Retry` pushes nothing.
+    Lookup,
+}
+
+/// Outcome of [`crate::Connection::note_established_failure`] (issue #935, ADR-0157).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReattachDecision {
+    /// Keep re-attaching.
+    Retry {
+        /// The handle's consecutive failed re-attach count, this failure included.
+        attempts: u32,
+        /// Whether the caller should log this failure at WARN rather than DEBUG: the first
+        /// failure, every power-of-two attempt, and every change of broker code.
+        log_escalate: bool,
+    },
+    /// The handle was terminalized with this failure.
+    Terminal(crate::error::TerminalFailure),
 }

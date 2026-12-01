@@ -159,6 +159,13 @@ pub enum ClientError {
     #[error(transparent)]
     ScalableRoute(#[from] crate::ScalableRouteError),
 
+    /// The broker terminally failed this producer or consumer (issue #935, ADR-0157): the
+    /// topic was deleted or terminated, the producer was fenced, or the opt-in
+    /// `established_reattach_limit` was exhausted. The handle will not recover; recreate it.
+    /// 1:1 with the tokio engine's `ClientError::Terminated`.
+    #[error("handle terminated by broker: {0}")]
+    Terminated(magnetar_proto::TerminalFailure),
+
     /// Catch-all for engine-internal misconfiguration.
     #[error("other: {0}")]
     Other(String),
@@ -346,6 +353,7 @@ impl<P: Providers> Client<P> {
             addr: addr.to_owned(),
             bootstrap_config: config,
             operation_retry: Arc::new(Mutex::new(magnetar_proto::OperationRetryConfig::default())),
+            established_reattach_limit: Arc::new(Mutex::new(None)),
             // ADR-0111: every pooled connection shares the bootstrap's budget.
             memory_limit: shared.memory_limit.clone(),
             providers: engine.providers().clone(),
@@ -394,6 +402,7 @@ impl<P: Providers> Client<P> {
             addr: addr.to_owned(),
             bootstrap_config: config,
             operation_retry: Arc::new(Mutex::new(magnetar_proto::OperationRetryConfig::default())),
+            established_reattach_limit: Arc::new(Mutex::new(None)),
             memory_limit: shared.memory_limit.clone(),
             providers: engine.providers().clone(),
             tls_config: Some(tls_config),
@@ -482,6 +491,26 @@ impl<P: Providers> Client<P> {
             .set_operation_retry_config(config.clone());
         if let Some(pool) = &self.pool {
             pool.set_operation_retry_config(config);
+        }
+        self
+    }
+
+    /// Bound the consecutive failed re-attach attempts of every ESTABLISHED producer and
+    /// consumer on the bootstrap and every future pooled connection (issue #935, ADR-0157).
+    ///
+    /// `None` (the default) keeps an established handle re-attaching until it is closed,
+    /// mirroring the Java client; only a deleted or terminated topic, or a fenced producer,
+    /// ends it. `Some(n)` fails it with
+    /// [`magnetar_proto::TerminalFailureKind::ReattachLimitExceeded`] on failure `n + 1`.
+    /// [`Self::with_operation_retry`]'s `max_retries` no longer bounds established handles.
+    #[must_use]
+    pub fn with_established_reattach_limit(self, limit: Option<u32>) -> Self {
+        self.shared
+            .inner
+            .lock()
+            .set_established_reattach_limit(limit);
+        if let Some(pool) = &self.pool {
+            pool.set_established_reattach_limit(limit);
         }
         self
     }
