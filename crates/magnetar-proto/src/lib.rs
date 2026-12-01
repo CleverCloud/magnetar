@@ -89,6 +89,7 @@ pub mod dag_watch;
 pub mod error;
 pub mod event;
 pub mod frame;
+pub mod handle_state;
 pub mod health_probe;
 pub(crate) mod log_fields;
 pub mod lookup;
@@ -147,7 +148,8 @@ pub use crate::cluster_failover::ControlledClusterFailover;
 pub use crate::conn::{
     AckRequest, Connection, ConnectionConfig, CreateProducerRequest, CryptoFailureAction,
     HandshakeState, KeySharedConfig, MAX_TRANSIENT_OPEN_RETRIES, MemoryLimitPolicy, OpOutcome,
-    PendingOpKey, RedirectUrlAllowList, SeekTarget, SubscribeRequest,
+    PendingOpKey, ReattachDecision, ReattachFailureSource, ReattachTarget, RedirectUrlAllowList,
+    SeekTarget, SubscribeRequest,
 };
 pub use crate::consumer::{ConsumerIdentity, ConsumerSlot, ConsumerStats, ShadowTopicMetadata};
 pub use crate::crypto::{EncryptError, MessageDecryptor, MessageEncryptor};
@@ -157,7 +159,9 @@ pub use crate::dag_watch::{
     DagValidationError, DagWatchSession, MergeEvent, OrderingEligibility, OrderingError,
     OrderingMode, ScalableTopicError, SplitEvent,
 };
-pub use crate::error::{ConsumerError, ProducerError, ProtocolError};
+pub use crate::error::{
+    ConsumerError, ProducerError, ProtocolError, TerminalFailure, TerminalFailureKind,
+};
 #[cfg(feature = "scalable-topics")]
 #[doc(hidden)]
 pub use crate::event::DeferredIncomingMessage;
@@ -168,6 +172,7 @@ pub use crate::frame::{
     DECOMPRESSION_VALIDATION_SLACK, Frame, FrameError, MAGIC_BROKER_ENTRY_METADATA, MAGIC_CRC32C,
     MAX_FRAME_SIZE, Payload, ZSTD_MIN_WINDOW_SIZE, decode_one, encode_command, encode_payload,
 };
+pub use crate::handle_state::HandleState;
 pub use crate::health_probe::{
     BrokerEndpointScheme, HealthProbe, broker_authority, broker_endpoint_scheme, probe_authority,
 };
@@ -179,7 +184,10 @@ pub use crate::markers::{
 pub use crate::memory_limit::{
     MemoryLimitController, MemoryLimitExceeded, MemoryReservation, MemoryWaiterId,
 };
-pub use crate::operation_retry::{OperationKind, OperationRetryConfig, is_retryable_broker_error};
+pub use crate::operation_retry::{
+    OperationKind, OperationRetryConfig, established_reattach_is_terminal,
+    is_retryable_broker_error, is_segment_topic,
+};
 pub use crate::producer::{ProducerIdentity, ProducerSlot, ProducerStats};
 pub use crate::receiver_queue::{
     Auto, DEFAULT_RECEIVER_QUEUE_SIZE, Fixed, FlowStats, ReceiverQueuePolicy, default_policy, fixed,

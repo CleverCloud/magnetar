@@ -1025,6 +1025,18 @@ impl<P: moonpool_core::Providers + Send + Sync + 'static> ProducerApi
         magnetar_runtime_moonpool::Producer::is_ready(self)
     }
 
+    fn terminal_failure(&self) -> Option<magnetar_proto::TerminalFailure> {
+        magnetar_runtime_moonpool::Producer::terminal_failure(self)
+    }
+
+    fn is_terminal(&self) -> bool {
+        magnetar_runtime_moonpool::Producer::is_terminal(self)
+    }
+
+    fn state(&self) -> magnetar_proto::HandleState {
+        magnetar_runtime_moonpool::Producer::state(self)
+    }
+
     fn topic(&self) -> String {
         magnetar_runtime_moonpool::Producer::topic(self)
     }
@@ -1163,6 +1175,14 @@ impl<P: moonpool_core::Providers + Send + Sync + 'static> ConsumerApi
 
     fn is_terminal(&self) -> bool {
         magnetar_runtime_moonpool::Consumer::is_terminal(self)
+    }
+
+    fn terminal_failure(&self) -> Option<magnetar_proto::TerminalFailure> {
+        magnetar_runtime_moonpool::Consumer::terminal_failure(self)
+    }
+
+    fn state(&self) -> magnetar_proto::HandleState {
+        magnetar_runtime_moonpool::Consumer::state(self)
     }
 
     fn is_connected(&self) -> bool {

@@ -4458,6 +4458,7 @@ mod tests {
             tls_config: None,
             bootstrap_config: config,
             operation_retry: Arc::new(Mutex::new(magnetar_proto::OperationRetryConfig::default())),
+            established_reattach_limit: Arc::new(Mutex::new(None)),
             memory_limit: bootstrap.memory_limit.clone(),
             auth_provider: None,
             service_url_provider: None,
@@ -10507,6 +10508,7 @@ mod tests {
                 ..Default::default()
             },
             operation_retry: Arc::new(Mutex::new(magnetar_proto::OperationRetryConfig::default())),
+            established_reattach_limit: Arc::new(Mutex::new(None)),
             memory_limit: tls_bootstrap.memory_limit.clone(),
             auth_provider: None,
             service_url_provider: None,

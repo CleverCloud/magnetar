@@ -84,6 +84,19 @@ impl<P: Providers> PulsarClient<MoonpoolEngine<P>> {
         }
     }
 
+    /// Bound the consecutive failed re-attach attempts of every ESTABLISHED producer and
+    /// consumer (issue #935, ADR-0157): forwards to
+    /// [`magnetar_runtime_moonpool::Client::with_established_reattach_limit`], the moonpool
+    /// twin of the tokio `ClientBuilder::established_reattach_limit`. `None` (the default)
+    /// keeps an established handle re-attaching until it is closed, like the Java client.
+    #[must_use]
+    pub fn with_established_reattach_limit(self, limit: Option<u32>) -> Self {
+        Self {
+            inner: self.inner.with_established_reattach_limit(limit),
+            ..self
+        }
+    }
+
     /// Borrow the inner runtime client. Useful when callers need to reach
     /// runtime-only APIs without losing the façade handle.
     #[must_use]

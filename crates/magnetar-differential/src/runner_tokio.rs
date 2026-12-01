@@ -1080,6 +1080,10 @@ fn classify(err: &ClientError) -> String {
         ClientError::Broker { code, .. } => format!("broker:{code}"),
         ClientError::SendRejected { code, .. } => format!("send-rejected:{code}"),
         ClientError::Closed => "closed".to_owned(),
+        // Issue #935: a broker-terminal handle — kind and code are the comparable part.
+        ClientError::Terminated(failure) => {
+            format!("terminated:{:?}:{}", failure.kind, failure.code)
+        }
         ClientError::EndOfTopic => "end-of-topic".to_owned(),
         ClientError::Timeout(_) => "timeout".to_owned(),
         // Terminal drop on a plain connection (peer close / fatal decode):
@@ -1120,6 +1124,16 @@ fn classify(err: &ClientError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifies_typed_terminal_failure() {
+        let error = ClientError::Terminated(magnetar_proto::TerminalFailure::new(
+            magnetar_proto::TerminalFailureKind::TopicTerminated,
+            magnetar_proto::pb::ServerError::TopicTerminatedError as i32,
+            "topic terminated",
+        ));
+        assert_eq!(classify(&error), "terminated:TopicTerminated:15");
+    }
 
     #[test]
     fn classifies_operation_timeout() {

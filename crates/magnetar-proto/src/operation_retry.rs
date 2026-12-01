@@ -63,6 +63,10 @@ pub struct OperationRetryConfig {
     ///
     /// `Some(0)` disables retries. `None` removes the count cap, but runtime
     /// engines still stop at the enclosing operation deadline.
+    ///
+    /// Bounds provisional create/subscribe, lookups, partition metadata and segment-child
+    /// reattach; established handles are bounded only by `established_reattach_limit`
+    /// (issue #935, ADR-0157).
     pub max_retries: Option<u32>,
 }
 
@@ -86,14 +90,32 @@ impl OperationRetryConfig {
     }
 
     /// Delay for the one-based failed-attempt number.
+    ///
+    /// The backoff is stepped at most 64 times, so the cost is constant
+    /// for an unbounded established re-attach counter (issue #935). The schedule has long
+    /// saturated at `max_backoff` by then.
     #[must_use]
     pub fn delay_after_failure(&self, failures: u32) -> Duration {
-        let steps = failures.max(1);
+        self.stepped_delay(failures, 0)
+    }
+
+    /// Delay before the next re-attach of an ESTABLISHED handle (issue #935, ADR-0157).
+    ///
+    /// Exponential from `initial_backoff` to `max_backoff` with up to 20 % negative jitter
+    /// seeded per handle, so many handles detached by the same unload do not re-attach in
+    /// lock-step. Never above `max_backoff`; constant work for any `failures`.
+    #[must_use]
+    pub fn delay_for_reattach(&self, failures: u32, seed: u64) -> Duration {
+        self.stepped_delay(failures, seed)
+    }
+
+    fn stepped_delay(&self, failures: u32, seed: u64) -> Duration {
+        let steps = failures.clamp(1, MAX_BACKOFF_STEPS);
         let mut backoff = Backoff::new(
             self.initial_backoff.min(self.max_backoff),
             self.max_backoff,
             DEFAULT_MANDATORY_STOP,
-            0,
+            seed,
         );
         let mut delay = backoff.next();
         for _ in 1..steps {
@@ -101,6 +123,38 @@ impl OperationRetryConfig {
         }
         delay
     }
+}
+
+/// Upper bound on the number of backoff steps one delay computation walks.
+const MAX_BACKOFF_STEPS: u32 = 64;
+
+/// Whether a broker rejection of an ESTABLISHED handle's re-attach is terminal (issue #935,
+/// ADR-0157).
+///
+/// Mirrors the Java client: once a producer or consumer has attached, it keeps reconnecting
+/// until the user closes it, except on `TopicNotFound` (every operation) and, for a producer,
+/// `TopicTerminatedError` and `ProducerFenced`. Every other code — `ServiceNotReady`,
+/// authorization, schema, unknown codes — is retried.
+#[must_use]
+pub fn established_reattach_is_terminal(operation: OperationKind, code: i32) -> bool {
+    let Ok(error) = pb::ServerError::try_from(code) else {
+        return false;
+    };
+    matches!(error, pb::ServerError::TopicNotFound)
+        || (operation == OperationKind::ProducerOpen
+            && matches!(
+                error,
+                pb::ServerError::TopicTerminatedError | pb::ServerError::ProducerFenced
+            ))
+}
+
+/// Whether `topic` names a scalable-topic segment child (`segment://`).
+///
+/// Segment children keep the bounded ADR-0080 re-attach policy: their controller
+/// re-assigns them, so an endless re-attach would fight its self-heal (ADR-0157).
+#[must_use]
+pub fn is_segment_topic(topic: &str) -> bool {
+    topic.starts_with("segment://")
 }
 
 #[cfg(test)]
@@ -162,6 +216,126 @@ mod tests {
         };
 
         assert!(config.delay_after_failure(1) <= Duration::from_secs(3));
+    }
+
+    /// Issue #935: the default schedule a reporter sees before a bounded give-up. Nine
+    /// failures span about fifty seconds of sleeps, not eight — the quoted log window only
+    /// showed the last leg.
+    #[test]
+    fn default_schedule_spans_about_fifty_seconds() {
+        let config = OperationRetryConfig::default();
+        let expected_ms = [1_904_u64, 3_516, 6_648, 6_960, 7_544, 7_864, 7_792, 7_528];
+        let mut total = Duration::ZERO;
+        for (index, expected) in expected_ms.iter().enumerate() {
+            let delay = config.delay_after_failure(index as u32 + 1);
+            let millis = delay.as_millis() as u64;
+            assert!(
+                millis.abs_diff(*expected) <= 1,
+                "failure {} slept {millis} ms, expected {expected} ms",
+                index + 1
+            );
+            total += delay;
+        }
+        assert!(total >= Duration::from_secs(45) && total <= Duration::from_secs(50));
+    }
+
+    #[test]
+    fn delay_after_failure_is_constant_work_for_huge_counts() {
+        let config = OperationRetryConfig::default();
+        assert_eq!(
+            config.delay_after_failure(u32::MAX),
+            config.delay_after_failure(64)
+        );
+        assert!(config.delay_after_failure(u32::MAX) <= config.max_backoff);
+    }
+
+    #[test]
+    fn delay_for_reattach_is_capped_and_seeded() {
+        let config = OperationRetryConfig::default();
+        let floor = config.initial_backoff.min(config.max_backoff).mul_f64(0.8);
+        for seed in 0..64 {
+            for failures in [0, 1, 2, 3, 10, u32::MAX] {
+                let delay = config.delay_for_reattach(failures, seed);
+                assert!(delay >= floor, "seed {seed} failures {failures}: {delay:?}");
+                assert!(delay <= config.max_backoff);
+            }
+        }
+    }
+
+    #[test]
+    fn reattach_jitter_differs_across_handles() {
+        let config = OperationRetryConfig::default();
+        let delays: std::collections::BTreeSet<Duration> = (1..=8)
+            .map(|seed| config.delay_for_reattach(3, seed))
+            .collect();
+        assert!(
+            delays.len() > 1,
+            "per-handle seeds must spread the schedule"
+        );
+    }
+
+    #[test]
+    fn established_terminal_set_matches_java() {
+        let terminal = [
+            (OperationKind::ProducerOpen, pb::ServerError::TopicNotFound),
+            (
+                OperationKind::ProducerOpen,
+                pb::ServerError::TopicTerminatedError,
+            ),
+            (OperationKind::ProducerOpen, pb::ServerError::ProducerFenced),
+            (OperationKind::Subscribe, pb::ServerError::TopicNotFound),
+            (OperationKind::Lookup, pb::ServerError::TopicNotFound),
+        ];
+        for (operation, code) in terminal {
+            assert!(
+                established_reattach_is_terminal(operation, code as i32),
+                "{operation:?} {code:?} is terminal"
+            );
+        }
+        let retried = [
+            (
+                OperationKind::Subscribe,
+                pb::ServerError::TopicTerminatedError as i32,
+            ),
+            (
+                OperationKind::Subscribe,
+                pb::ServerError::ProducerFenced as i32,
+            ),
+            (
+                OperationKind::Lookup,
+                pb::ServerError::TopicTerminatedError as i32,
+            ),
+            (
+                OperationKind::ProducerOpen,
+                pb::ServerError::ServiceNotReady as i32,
+            ),
+            (
+                OperationKind::ProducerOpen,
+                pb::ServerError::AuthorizationError as i32,
+            ),
+            (
+                OperationKind::ProducerOpen,
+                pb::ServerError::IncompatibleSchema as i32,
+            ),
+            (
+                OperationKind::Subscribe,
+                pb::ServerError::SubscriptionNotFound as i32,
+            ),
+            (
+                OperationKind::ProducerOpen,
+                pb::ServerError::UnknownError as i32,
+            ),
+            (OperationKind::ProducerOpen, 9_999),
+            (OperationKind::ProducerOpen, -1),
+        ];
+        for (operation, code) in retried {
+            assert!(
+                !established_reattach_is_terminal(operation, code),
+                "{operation:?} {code} is retried"
+            );
+        }
+        assert!(is_segment_topic("segment://public/default/t/0000"));
+        assert!(!is_segment_topic("persistent://public/default/t"));
     }
 
     #[test]

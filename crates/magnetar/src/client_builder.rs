@@ -54,6 +54,7 @@ pub struct ClientBuilder {
     consumer_stall_auto_recovery: Option<u32>,
     operation_timeout: Option<Duration>,
     operation_retry: Option<magnetar_proto::OperationRetryConfig>,
+    established_reattach_limit: Option<u32>,
     /// `None` = unset, inherit `ConnectionConfig::default()`'s `Some(30s)`.
     ack_response_timeout: Option<AckResponseTimeoutOverride>,
     auth_method_name: Option<String>,
@@ -82,6 +83,7 @@ impl Default for ClientBuilder {
             consumer_stall_auto_recovery: None,
             operation_timeout: None,
             operation_retry: None,
+            established_reattach_limit: None,
             ack_response_timeout: None,
             auth_method_name: None,
             auth_data: None,
@@ -338,18 +340,37 @@ impl ClientBuilder {
     /// Configure broker-operation retries independently from transport
     /// reconnection.
     ///
-    /// Applies to lookup, partition metadata, producer-open, and subscribe.
+    /// Applies to lookup, partition metadata, and the FIRST producer-open and subscribe.
     /// Producer-open additionally retries both producer-quota variants and
     /// `ProducerBusy`; subscribe additionally retries `ConsumerBusy`.
     /// Before first attachment, producer-open and subscribe retries re-run
-    /// lookup and routing with a fresh provisional handle. Established
-    /// reattachment remains driver-owned.
+    /// lookup and routing with a fresh provisional handle.
     /// `max_retries` counts re-issues after the initial attempt; `None`
     /// removes the count cap but the enclosing [`Self::operation_timeout`]
     /// deadline still bounds the operation.
+    ///
+    /// Once a producer or consumer has attached, its re-attachment after a bundle unload or
+    /// reconnect is driver-owned and, like the Java client, unbounded: `initial_backoff` /
+    /// `max_backoff` pace it, but `max_retries` no longer ends it (issue #935, ADR-0157).
+    /// Use [`Self::established_reattach_limit`] to bound it.
     #[must_use]
     pub fn operation_retry(mut self, config: magnetar_proto::OperationRetryConfig) -> Self {
         self.operation_retry = Some(config);
+        self
+    }
+
+    /// Bound the consecutive failed re-attach attempts of every ESTABLISHED producer and
+    /// consumer (issue #935, ADR-0157).
+    ///
+    /// By default an established handle keeps re-attaching until it is closed, mirroring the
+    /// Java client; only a deleted or terminated topic, or a fenced producer, ends it. With a
+    /// limit of `n`, failure `n + 1` fails the handle with
+    /// [`crate::PulsarError::Terminated`] of kind
+    /// [`crate::TerminalFailureKind::ReattachLimitExceeded`] — the migration path for code
+    /// that relied on `max_retries` to bound established handles before 2.2.
+    #[must_use]
+    pub fn established_reattach_limit(mut self, limit: u32) -> Self {
+        self.established_reattach_limit = Some(limit);
         self
     }
 
@@ -523,6 +544,7 @@ impl ClientBuilder {
         // into the connect-flavour branches below.
         let connections_per_broker = self.connections_per_broker;
         let operation_retry = self.operation_retry.clone();
+        let established_reattach_limit = self.established_reattach_limit;
         let mut config = magnetar_proto::conn::ConnectionConfig::default();
         if let Some(v) = self.client_version {
             config.client_version = v;
@@ -672,6 +694,7 @@ impl ClientBuilder {
             Some(config) => inner.with_operation_retry(config),
             None => inner,
         };
+        let inner = inner.with_established_reattach_limit(established_reattach_limit);
         let inner = match connections_per_broker {
             Some(n) => inner.with_connections_per_broker(n),
             None => inner,

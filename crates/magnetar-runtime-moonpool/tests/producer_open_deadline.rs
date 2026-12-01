@@ -408,10 +408,91 @@ async fn send_recovers_after_an_unanswered_reattach_reaches_its_deadline() {
         .await;
 }
 
-/// #887 terminal branch: when the configured `OperationRetryConfig` refuses another
-/// re-issue, the expiry terminalizes the slot through `fail_producer_open_with_broker_error`
-/// instead of arming a leg nobody would honour. The parked publish resolves `Err` on the
-/// open's deadline rather than hanging for its own far longer `send_timeout`.
+/// Issue #935: with no `established_reattach_limit`, an unanswered re-attach keeps
+/// re-issuing even under `max_retries = Some(0)`, which now bounds only provisional opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unanswered_reattach_keeps_reissuing_by_default() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (addr, log) = spawn_broker(BrokerBehaviour {
+                swallowed_reattaches: 1,
+            })
+            .await;
+            let engine = MoonpoolEngine::new(TokioProviders::new());
+            let client = tokio::time::timeout(
+                HANG_GUARD,
+                Client::connect_plain(&engine, &addr, deadline_config()),
+            )
+            .await
+            .expect("connect did not time out")
+            .expect("connect ok")
+            .with_operation_retry(OperationRetryConfig {
+                initial_backoff: Duration::from_millis(200),
+                max_backoff: Duration::from_millis(200),
+                max_retries: Some(0),
+            });
+            let producer = tokio::time::timeout(
+                HANG_GUARD,
+                client.open_producer(CreateProducerRequest {
+                    topic: "persistent://public/default/open-deadline-935-moonpool-default"
+                        .to_owned(),
+                    send_timeout: Some(Duration::from_mins(2)),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("open_producer did not time out")
+            .expect("open_producer ok");
+
+            tokio::time::timeout(HANG_GUARD, producer.send(outgoing(b"first")))
+                .await
+                .expect("first send did not time out")
+                .expect("first send ok");
+
+            // The broker has closed the producer and swallowed the re-attach. This send
+            // used to hang until its own `send_timeout` and then fail forever; it can only
+            // resolve `Ok` if the unanswered open reached a deadline and was re-issued.
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                producer.send(outgoing(b"after-swallowed-reattach")),
+            )
+            .await
+            .expect(
+                "send WEDGED: the unanswered re-attach carried no deadline, so the slot kept \
+                 a shut drain gate and a pending open forever (issue #887)",
+            )
+            .expect("post-close send must resolve Ok once the re-issued open is acked");
+
+            assert_eq!(
+                *log.producer_opens.lock(),
+                vec![None, Some(1), Some(2)],
+                "initial open, the swallowed re-attach at epoch 1, then the deadline's own \
+                 retry leg re-issuing at epoch 2"
+            );
+            assert_eq!(
+                log.accepts.load(Ordering::SeqCst),
+                1,
+                "the expiry re-issues on the SAME connection — no reconnect"
+            );
+            assert!(
+                producer.last_disconnected_timestamp().is_none(),
+                "an unanswered open is not a transport disconnect"
+            );
+            assert!(
+                producer.is_ready(),
+                "the re-issued open's ack restores readiness"
+            );
+            client.close().await;
+        })
+        .await;
+}
+
+/// #887 terminal branch: when the opt-in `established_reattach_limit` refuses another
+/// re-issue (issue #935 — `max_retries` no longer bounds an established producer), the expiry
+/// terminalizes the slot with a typed failure instead of arming a leg nobody would honour. The
+/// parked publish resolves `Err` on the open's deadline rather than hanging for its own far longer
+/// `send_timeout`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unanswered_reattach_fails_the_send_once_the_retry_budget_is_exhausted() {
     let local = tokio::task::LocalSet::new();
@@ -433,7 +514,8 @@ async fn unanswered_reattach_fails_the_send_once_the_retry_budget_is_exhausted()
                 initial_backoff: Duration::from_millis(200),
                 max_backoff: Duration::from_millis(200),
                 max_retries: Some(0),
-            });
+            })
+            .with_established_reattach_limit(Some(0));
             let producer = tokio::time::timeout(
                 HANG_GUARD,
                 client.open_producer(CreateProducerRequest {

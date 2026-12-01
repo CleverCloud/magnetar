@@ -412,8 +412,10 @@ impl<C: ConsumerApi + Clone> MultiTopicsConsumer<C> {
     /// is terminal (closed, a terminal subscribe failure, or its connection lost for good)
     /// resolves `Err` at once and forever, so it leaves the sweep and the wait goes on over
     /// the remaining topics. Messages still queued on such a child are delivered first. The
-    /// failure is therefore invisible to this call as long as one topic is live; poll
-    /// [`MultiTopicsConsumer::is_connected`] to observe it.
+    /// failure is therefore invisible to this call as long as one topic is live; read
+    /// [`MultiTopicsConsumer::child_states`] to observe it.
+    /// [`MultiTopicsConsumer::is_connected`] cannot: it is connection-level, and a child the
+    /// broker terminally failed (issue #935) sits on a live connection.
     ///
     /// # Errors
     ///
@@ -421,7 +423,8 @@ impl<C: ConsumerApi + Clone> MultiTopicsConsumer<C> {
     /// message (a decrypt or decompress failure under the default
     /// `CryptoFailureAction::Fail`) while it stays open returns that error, naming its topic;
     /// the next call can succeed. Returns an error once every child of the snapshot is
-    /// terminal, naming the last one.
+    /// terminal, naming the last one — [`PulsarError::Terminated`] when the broker terminally
+    /// failed that child (issue #935).
     pub async fn receive(&self) -> Result<MultiTopicsMessage, PulsarError> {
         // Snapshot the consumer set under the lock and release before awaiting — holding
         // the mutex across an await would serialise receive against add_topic /
@@ -434,11 +437,12 @@ impl<C: ConsumerApi + Clone> MultiTopicsConsumer<C> {
         }
         if snapshot.len() == 1 {
             let nc = &snapshot[0];
-            let msg = nc
-                .consumer
-                .receive()
-                .await
-                .map_err(|e| PulsarError::Other(format!("receive: {}: {e}", nc.topic)))?;
+            let msg = nc.consumer.receive().await.map_err(|e| {
+                crate::engine::consumer_receive_error(
+                    &nc.consumer,
+                    format!("receive: {}: {e}", nc.topic),
+                )
+            })?;
             self.inner.cursor.store(0, Ordering::Relaxed);
             return Ok(MultiTopicsMessage {
                 topic: nc.topic.clone(),
@@ -502,10 +506,13 @@ impl<C: ConsumerApi + Clone> MultiTopicsConsumer<C> {
             }
             terminal[original_idx] = true;
             if terminal.iter().all(|&done| done) {
-                return Err(PulsarError::Other(format!(
-                    "receive: every subscribed topic is terminal, last error on {}: {err}",
-                    nc.topic
-                )));
+                return Err(crate::engine::consumer_receive_error(
+                    &nc.consumer,
+                    format!(
+                        "receive: every subscribed topic is terminal, last error on {}: {err}",
+                        nc.topic
+                    ),
+                ));
             }
         }
     }
@@ -524,11 +531,25 @@ impl<C: ConsumerApi + Clone> MultiTopicsConsumer<C> {
     }
 
     /// `true` while every child consumer reports the underlying connection is up.
-    /// Mirrors Java `Consumer#isConnected` at the multi-topic / partitioned scope.
+    /// Connection-level, like each child's `is_connected`; read [`Self::child_states`] for the
+    /// per-child lifecycle.
     #[must_use]
     pub fn is_connected(&self) -> bool {
         let guard = self.inner.consumers.lock();
         !guard.is_empty() && guard.iter().all(|c| c.consumer.is_connected())
+    }
+
+    /// `(topic, state)` of every child consumer, in subscription order (issue #935): which
+    /// children are attached, re-subscribing after a bundle unload, terminally failed by the
+    /// broker, or closed.
+    #[must_use]
+    pub fn child_states(&self) -> Vec<(String, crate::HandleState)> {
+        self.inner
+            .consumers
+            .lock()
+            .iter()
+            .map(|nc| (nc.topic.clone(), nc.consumer.state()))
+            .collect()
     }
 
     /// Earliest disconnect wall-clock across all child consumers. `None` if no child has

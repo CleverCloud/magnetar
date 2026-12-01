@@ -72,6 +72,9 @@ pub(crate) struct ConnectionFactory<P: Providers> {
     /// Runtime-owned operation retry policy, separate from the public
     /// `ConnectionConfig` source-compatible surface.
     pub(crate) operation_retry: Arc<Mutex<magnetar_proto::OperationRetryConfig>>,
+    /// Opt-in bound on established re-attach attempts (issue #935, ADR-0157). Rides the
+    /// factory like `operation_retry`, so every pool entry inherits the client's setting.
+    pub(crate) established_reattach_limit: Arc<Mutex<Option<u32>>>,
     /// The client-wide publish memory budget (issue #867, ADR-0111), shared
     /// with the bootstrap connection: every pool entry draws on this one
     /// controller. Mirrors the tokio factory's field of the same name.
@@ -244,6 +247,10 @@ pub(crate) struct ProxyConnectionPool<P: Providers> {
 impl<P: Providers> ProxyConnectionPool<P> {
     pub(crate) fn set_operation_retry_config(&self, config: magnetar_proto::OperationRetryConfig) {
         *self.factory.operation_retry.lock() = config;
+    }
+
+    pub(crate) fn set_established_reattach_limit(&self, limit: Option<u32>) {
+        *self.factory.established_reattach_limit.lock() = limit;
     }
 }
 
@@ -700,6 +707,8 @@ async fn build_entry_async<P: Providers>(
         .inner
         .lock()
         .set_operation_retry_config(factory.operation_retry.lock().clone());
+    let limit = *factory.established_reattach_limit.lock();
+    shared.inner.lock().set_established_reattach_limit(limit);
     // `None` — the spawned task wraps this whole build in the single
     // provider-owned operation timeout, so handshake reads remain bounded
     // without arming a second timer inside `handshake_plain`.
@@ -784,6 +793,7 @@ mod tests {
                 ..ConnectionConfig::default()
             },
             operation_retry: Arc::new(Mutex::new(magnetar_proto::OperationRetryConfig::default())),
+            established_reattach_limit: Arc::new(Mutex::new(None)),
             memory_limit: magnetar_proto::MemoryLimitController::from_config(
                 &ConnectionConfig::default(),
             ),

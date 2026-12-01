@@ -75,6 +75,23 @@ enum RetryRequest {
     Consumer(ConsumerHandle, RequestId),
 }
 
+impl RetryRequest {
+    /// The established handle this leg re-attaches (issue #935).
+    fn target(self) -> magnetar_proto::ReattachTarget {
+        match self {
+            Self::Producer(handle, _) => magnetar_proto::ReattachTarget::Producer(handle),
+            Self::Consumer(handle, _) => magnetar_proto::ReattachTarget::Consumer(handle),
+        }
+    }
+
+    /// The failed wire generation this leg is bound to.
+    fn failed_request_id(self) -> RequestId {
+        match self {
+            Self::Producer(_, request_id) | Self::Consumer(_, request_id) => request_id,
+        }
+    }
+}
+
 /// Push one scalable-topic event into the per-client buffer and wake
 /// `next_scalable_event`.
 ///
@@ -160,36 +177,41 @@ fn drain_driver_events_or_disconnect(shared: &Arc<ConnectionShared>) -> Result<(
 /// stall every open-producer / subscribe round-trip (regressed in the
 /// M8 differential `broker_smoke` test on 2026-05-22; see ADR-0021).
 fn handle_pending_events(shared: &Arc<ConnectionShared>) -> Result<(), ClientError> {
-    while let Some(retry) = shared.inner.lock().poll_driver_retry() {
+    loop {
+        // Popped in its own statement so the connection guard is released before
+        // `schedule_retry_leg` locks again to size the leg (parking_lot is not re-entrant).
+        let Some(retry) = shared.inner.lock().poll_driver_retry() else {
+            break;
+        };
         match retry {
             DriverRetry::Producer {
                 handle,
                 failed_request_id,
                 code,
                 message,
-            } => {
-                tracing::warn!(
-                    ?handle,
-                    code,
-                    message = crate::log_fields::truncate_broker_str(&message),
-                    "producer-open transient error; scheduling lookup + retry"
-                );
-                spawn_retry_leg(shared, RetryRequest::Producer(handle, failed_request_id));
-            }
+                attempts,
+                log_escalate,
+            } => schedule_retry_leg(
+                shared,
+                RetryRequest::Producer(handle, failed_request_id),
+                (code, &message),
+                attempts,
+                log_escalate,
+            ),
             DriverRetry::Consumer {
                 handle,
                 failed_request_id,
                 code,
                 message,
-            } => {
-                tracing::warn!(
-                    ?handle,
-                    code,
-                    message = crate::log_fields::truncate_broker_str(&message),
-                    "consumer-subscribe transient error; scheduling lookup + retry"
-                );
-                spawn_retry_leg(shared, RetryRequest::Consumer(handle, failed_request_id));
-            }
+                attempts,
+                log_escalate,
+            } => schedule_retry_leg(
+                shared,
+                RetryRequest::Consumer(handle, failed_request_id),
+                (code, &message),
+                attempts,
+                log_escalate,
+            ),
             _ => {}
         }
     }
@@ -590,82 +612,253 @@ async fn wait_retry_delay(
     }
 }
 
-fn spawn_retry_leg(shared: &Arc<ConnectionShared>, request: RetryRequest) {
+/// Log one established re-attach failure and arm its retry leg (issue #935, ADR-0157).
+///
+/// The first failure, every power-of-two attempt and every change of broker code log at
+/// WARN; the rest at DEBUG, so an unbounded re-attach cannot flood the log. The leg's first
+/// delay is read here once, because reading it consumes the one-shot immediate-reconnect
+/// flag a broker close with an assigned URL sets.
+fn schedule_retry_leg(
+    shared: &Arc<ConnectionShared>,
+    request: RetryRequest,
+    (code, message): (i32, &str),
+    attempts: u32,
+    log_escalate: bool,
+) {
+    let delay = shared.inner.lock().reattach_delay(request.target());
+    log_reattach_failure(request, (code, message), attempts, log_escalate, delay);
+    spawn_retry_leg(shared, request, delay);
+}
+
+/// The one log record of an established re-attach failure, whether the broker rejected the
+/// open or the retry leg's own lookup failed (issue #935, ADR-0157): WARN when the proto
+/// policy point escalated it, DEBUG otherwise.
+fn log_reattach_failure(
+    request: RetryRequest,
+    (code, message): (i32, &str),
+    attempts: u32,
+    log_escalate: bool,
+    delay: std::time::Duration,
+) {
+    // Bounded outside the macro: a `tracing` field expression only runs when a subscriber
+    // enables the level, and the coverage gate runs with none.
+    let next_delay_ms = delay.as_millis() as u64;
+    let message = crate::log_fields::truncate_broker_str(message);
+    if log_escalate {
+        tracing::warn!(
+            ?request,
+            code,
+            message,
+            attempts,
+            next_delay_ms,
+            "established re-attach failed; scheduling lookup + retry"
+        );
+    } else {
+        tracing::debug!(
+            ?request,
+            code,
+            message,
+            attempts,
+            next_delay_ms,
+            "established re-attach failed; scheduling lookup + retry"
+        );
+    }
+}
+
+fn spawn_retry_leg(
+    shared: &Arc<ConnectionShared>,
+    request: RetryRequest,
+    delay: std::time::Duration,
+) {
     let shared = shared.clone();
     tokio::spawn(async move {
-        let delay = {
-            let conn = shared.inner.lock();
-            let failures = match request {
-                RetryRequest::Producer(handle, _) => conn.producer_transient_open_attempts(handle),
-                RetryRequest::Consumer(handle, _) => {
-                    conn.consumer_transient_subscribe_attempts(handle)
-                }
-            };
-            conn.operation_retry_config().delay_after_failure(failures)
-        };
-        if !wait_retry_delay(&shared, request, delay).await {
-            return;
-        }
-        let topic = retry_request_topic(&shared.inner.lock(), request);
-        let Some(topic) = topic else { return };
-        if !lookup_then(&shared, &topic, request).await {
-            return;
-        }
-        let request_id = {
-            let mut conn = shared.inner.lock();
-            match request {
-                RetryRequest::Producer(handle, failed_request_id) => {
-                    conn.retry_producer_open_if_current(handle, failed_request_id)
-                }
-                RetryRequest::Consumer(handle, failed_request_id) => {
-                    conn.retry_consumer_subscribe_if_current(handle, failed_request_id)
-                }
-            }
-        };
-        if request_id.is_some() {
-            shared.driver_waker.notify_one();
-        }
+        run_retry_leg(&shared, request, delay).await;
     });
+}
+
+/// What a non-segment leg does after its owner-resolution step.
+enum LegStep {
+    /// Re-issue the open in place on this connection.
+    Reissue,
+    /// The lookup failed transiently: sleep this long and resolve again.
+    Retry(std::time::Duration),
+    /// The request stopped being current, or the handle was terminalized.
+    Abort,
+}
+
+/// One driver-owned re-attach leg: sleep, resolve, re-issue (issue #935, ADR-0157).
+///
+/// A scalable segment child keeps the bounded ADR-0080 lookup ([`lookup_then`]). Every other
+/// established handle resolves through [`resolve_established_leg`], whose failures feed the
+/// proto policy point and loop on its backoff instead of ending the leg — no leg-local
+/// counter is left to exhaust.
+async fn run_retry_leg(
+    shared: &Arc<ConnectionShared>,
+    request: RetryRequest,
+    mut delay: std::time::Duration,
+) {
+    loop {
+        if !wait_retry_delay(shared, request, delay).await {
+            return;
+        }
+        let Some(topic) = retry_request_topic(&shared.inner.lock(), request) else {
+            return;
+        };
+        if magnetar_proto::is_segment_topic(&topic) {
+            if !lookup_then(shared, &topic, request).await {
+                return;
+            }
+        } else {
+            match resolve_established_leg(shared, &topic, request).await {
+                LegStep::Reissue => {}
+                LegStep::Retry(next) => {
+                    delay = next;
+                    continue;
+                }
+                LegStep::Abort => return,
+            }
+        }
+        reissue_in_place(shared, request);
+        return;
+    }
+}
+
+/// Re-issue the failed open on this connection if its generation is still current.
+fn reissue_in_place(shared: &Arc<ConnectionShared>, request: RetryRequest) {
+    let request_id = {
+        let mut conn = shared.inner.lock();
+        match request {
+            RetryRequest::Producer(handle, failed_request_id) => {
+                conn.retry_producer_open_if_current(handle, failed_request_id)
+            }
+            RetryRequest::Consumer(handle, failed_request_id) => {
+                conn.retry_consumer_subscribe_if_current(handle, failed_request_id)
+            }
+        }
+    };
+    if request_id.is_some() {
+        shared.driver_waker.notify_one();
+    }
+}
+
+/// Owner-resolution step of an established (non-segment) leg.
+///
+/// Any `Connect` or `Redirected` answer re-issues in place on this connection; a rejection
+/// there feeds the policy point like any other re-attach failure. Every failure of the
+/// lookup itself — a broker error, or an unexpected outcome (the pre-#935 `other =>`
+/// strand) — goes through [`note_leg_lookup_failure`]: only `TopicNotFound` is terminal.
+async fn resolve_established_leg(
+    shared: &Arc<ConnectionShared>,
+    topic: &str,
+    request: RetryRequest,
+) -> LegStep {
+    let Some(outcome) = retry_lookup_once(shared, topic, request).await else {
+        return LegStep::Abort;
+    };
+    let (code, message) = match outcome {
+        OpOutcome::LookupResponse {
+            outcome:
+                magnetar_proto::LookupOutcome::Connect { .. }
+                | magnetar_proto::LookupOutcome::Redirected { .. },
+            ..
+        } => {
+            tracing::debug!(%topic, "retry-path lookup resolved");
+            return LegStep::Reissue;
+        }
+        OpOutcome::LookupResponse {
+            outcome: magnetar_proto::LookupOutcome::Failed { code, message },
+            ..
+        }
+        | OpOutcome::Error { code, message, .. } => (code, message),
+        other => {
+            tracing::debug!(?other, %topic, "retry-path lookup landed unexpected outcome");
+            (-1, "retry-path lookup landed unexpected outcome".to_owned())
+        }
+    };
+    note_leg_lookup_failure(shared, request, code, &message)
+}
+
+/// Feed a failed leg lookup to the proto policy point under one lock acquisition.
+fn note_leg_lookup_failure(
+    shared: &Arc<ConnectionShared>,
+    request: RetryRequest,
+    code: i32,
+    message: &str,
+) -> LegStep {
+    let mut conn = shared.inner.lock();
+    let decision = retry_request_topic(&conn, request).map(|_| {
+        conn.note_established_failure(
+            request.target(),
+            request.failed_request_id(),
+            code,
+            message,
+            magnetar_proto::ReattachFailureSource::Lookup,
+        )
+    });
+    if let Some(magnetar_proto::ReattachDecision::Retry {
+        attempts,
+        log_escalate,
+    }) = decision
+    {
+        let delay = conn.reattach_delay(request.target());
+        drop(conn);
+        log_reattach_failure(request, (code, message), attempts, log_escalate, delay);
+        LegStep::Retry(delay)
+    } else {
+        drop(conn);
+        shared.driver_waker.notify_one();
+        LegStep::Abort
+    }
+}
+
+/// Issue one retry-path `CommandLookupTopic` on this connection and await its outcome.
+/// `None` once the leg's request stopped being current (cancelled, superseded, or the
+/// connection is not handshaken).
+async fn retry_lookup_once(
+    shared: &Arc<ConnectionShared>,
+    topic: &str,
+    request: RetryRequest,
+) -> Option<OpOutcome> {
+    use crate::client::RequestFut;
+
+    let request_id = {
+        let mut conn = shared.inner.lock();
+        retry_request_topic(&conn, request)?;
+        conn.lookup(topic, false)
+    };
+    shared.driver_waker.notify_one();
+    let outcome_fut = RequestFut::cancellable(shared.clone(), request_id);
+    tokio::pin!(outcome_fut);
+    let outcome = loop {
+        let cancelled = shared.operation_cancel_notify.notified();
+        tokio::pin!(cancelled);
+        cancelled.as_mut().enable();
+        retry_request_topic(&shared.inner.lock(), request)?;
+        tokio::select! {
+            biased;
+            () = cancelled.as_mut() => {}
+            outcome = outcome_fut.as_mut() => break outcome,
+        }
+    };
+    retry_request_topic(&shared.inner.lock(), request)?;
+    Some(outcome)
 }
 
 /// Issue a `CommandLookupTopic` and await the broker's `CommandLookupTopicResponse` /
 /// `CommandError`. Returns `true` only after a usable `Connect` outcome.
-/// Retryable lookup failures are re-issued under the configured operation
-/// policy; a terminal failure terminalizes the opening handle with the exact
-/// broker code/message and returns `false`.
+/// Retryable lookup failures — and an unexpected outcome — are re-issued under the
+/// configured operation policy; a terminal failure terminalizes the opening handle with the
+/// exact broker code/message and returns `false`.
+///
+/// Since issue #935 this bounded path serves scalable segment children only (ADR-0157).
 async fn lookup_then(shared: &Arc<ConnectionShared>, topic: &str, request: RetryRequest) -> bool {
-    use crate::client::RequestFut;
-
     let retry_config = shared.inner.lock().operation_retry_config().clone();
     let mut failures = 0_u32;
     loop {
-        let request_id = {
-            let mut conn = shared.inner.lock();
-            if retry_request_topic(&conn, request).is_none() {
-                return false;
-            }
-            conn.lookup(topic, false)
-        };
-        shared.driver_waker.notify_one();
-        let outcome_fut = RequestFut::cancellable(shared.clone(), request_id);
-        tokio::pin!(outcome_fut);
-        let outcome = loop {
-            let cancelled = shared.operation_cancel_notify.notified();
-            tokio::pin!(cancelled);
-            cancelled.as_mut().enable();
-            if retry_request_topic(&shared.inner.lock(), request).is_none() {
-                return false;
-            }
-            tokio::select! {
-                biased;
-                () = cancelled.as_mut() => {}
-                outcome = outcome_fut.as_mut() => break outcome,
-            }
-        };
-        if retry_request_topic(&shared.inner.lock(), request).is_none() {
+        let Some(outcome) = retry_lookup_once(shared, topic, request).await else {
             return false;
-        }
-        match outcome {
+        };
+        let (code, message) = match outcome {
             OpOutcome::LookupResponse {
                 outcome: magnetar_proto::LookupOutcome::Connect { .. },
                 ..
@@ -677,29 +870,7 @@ async fn lookup_then(shared: &Arc<ConnectionShared>, topic: &str, request: Retry
                 outcome: magnetar_proto::LookupOutcome::Failed { code, message },
                 ..
             }
-            | OpOutcome::Error { code, message, .. } => {
-                failures = failures.saturating_add(1);
-                if magnetar_proto::is_retryable_broker_error(
-                    magnetar_proto::OperationKind::Lookup,
-                    code,
-                ) && retry_config.should_retry_after_failure(failures)
-                {
-                    let delay = retry_config.delay_after_failure(failures);
-                    tracing::debug!(
-                        %topic,
-                        code,
-                        failures,
-                        ?delay,
-                        "retry-path lookup rejected transiently; re-issuing"
-                    );
-                    if !wait_retry_delay(shared, request, delay).await {
-                        return false;
-                    }
-                    continue;
-                }
-                terminalize_retry_request(shared, request, code, &message);
-                return false;
-            }
+            | OpOutcome::Error { code, message, .. } => (code, message),
             OpOutcome::LookupResponse {
                 outcome: magnetar_proto::LookupOutcome::Redirected { .. },
                 ..
@@ -712,11 +883,35 @@ async fn lookup_then(shared: &Arc<ConnectionShared>, topic: &str, request: Retry
                 );
                 return false;
             }
+            // Pre-#935 this arm returned `false` and stranded the handle with no pending
+            // request, no leg and no deadline. It is a retryable failure now.
             other => {
-                tracing::warn!(?other, %topic, "retry-path lookup landed unexpected outcome");
+                tracing::debug!(?other, %topic, "retry-path lookup landed unexpected outcome");
+                (
+                    magnetar_proto::pb::ServerError::MetadataError as i32,
+                    "retry-path lookup landed unexpected outcome".to_owned(),
+                )
+            }
+        };
+        failures = failures.saturating_add(1);
+        if magnetar_proto::is_retryable_broker_error(magnetar_proto::OperationKind::Lookup, code)
+            && retry_config.should_retry_after_failure(failures)
+        {
+            let delay = retry_config.delay_after_failure(failures);
+            tracing::debug!(
+                %topic,
+                code,
+                failures,
+                ?delay,
+                "retry-path lookup rejected transiently; re-issuing"
+            );
+            if !wait_retry_delay(shared, request, delay).await {
                 return false;
             }
+            continue;
         }
+        terminalize_retry_request(shared, request, code, &message);
+        return false;
     }
 }
 
@@ -2471,7 +2666,15 @@ mod tests {
         let producer =
             Producer::assemble(shared.clone(), handle, slot, CompressionKind::None, None);
         let weak = Arc::downgrade(&shared);
-        spawn_retry_leg(&shared, RetryRequest::Producer(handle, failed_request_id));
+        let delay = shared
+            .inner
+            .lock()
+            .reattach_delay(RetryRequest::Producer(handle, failed_request_id).target());
+        spawn_retry_leg(
+            &shared,
+            RetryRequest::Producer(handle, failed_request_id),
+            delay,
+        );
 
         drop(producer);
         drop(shared);

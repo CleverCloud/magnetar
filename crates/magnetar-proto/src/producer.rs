@@ -264,20 +264,27 @@ pub struct ProducerState {
     /// reconnect replace it; replies and delayed retry legs from an older
     /// request id are ignored.
     pub(crate) open_request_id: Option<RequestId>,
-    /// Number of consecutive retryable `CommandProducer` rejections
-    /// returned for this producer since the last success. Bumped by the
-    /// [`crate::Connection`] error handler on each transient open failure;
-    /// reset to `0` when the re-attach is acked (`CommandProducerSuccess`).
+    /// Number of consecutive failed re-attach attempts (broker rejections, open timeouts and
+    /// retry-leg lookup failures) for this producer since the last success. Reset to `0`
+    /// when the re-attach is acked (`CommandProducerSuccess`); it survives a connection
+    /// `reset()`, so the backoff keeps escalating across a supervised reconnect.
     /// The runtime drivers read it via
     /// [`crate::Connection::producer_transient_open_attempts`] to size their
-    /// exponential-backoff sleep before the next lookup + retry, and the proto
-    /// layer surfaces a terminal `ProducerOpenFailed` once it crosses
-    /// [`crate::OperationRetryConfig::max_retries`] (issue #302 / ADR-0080).
+    /// exponential-backoff sleep before the next lookup + retry. For an ESTABLISHED producer
+    /// it is only a backoff input, a diagnostic, and the input to the optional
+    /// `established_reattach_limit` (issue #935, ADR-0157); a scalable segment child is still
+    /// bounded by [`crate::OperationRetryConfig::max_retries`] (issue #302 / ADR-0080).
     pub transient_open_attempts: u32,
     /// Last retryable broker rejection observed while this producer is
     /// opening. Runtime deadlines surface it instead of replacing useful
     /// broker diagnostics with a synthetic timeout.
     pub(crate) last_open_error: Option<(i32, String)>,
+    /// Typed terminal failure recorded when the broker terminally rejected this producer's
+    /// re-attach (issue #935). Set under the slot lock before `closed` flips.
+    pub(crate) terminal_detail: Option<crate::error::TerminalFailure>,
+    /// One-shot: the next retry leg sleeps zero (a broker close carried an assigned broker
+    /// URL, Java's immediate reconnect). Cleared when read and on re-attach success.
+    pub(crate) reattach_immediately: bool,
     /// Cumulative count of logical messages handed to the wire (sum of `num_messages` per
     /// emitted SEND, including each chunk of a chunked publish). Mirrors Java
     /// `ProducerStats#getTotalMsgsSent`.
@@ -475,6 +482,25 @@ impl ProducerSlot {
         publish_time_ms: u64,
         now: std::time::Instant,
     ) -> Result<SequenceId, crate::error::ProtocolError> {
+        self.try_queue_send_reserved(msg, reservation, publish_time_ms, now)
+            .map_err(|_| crate::error::ProtocolError::InvariantViolation("producer rejected send"))
+    }
+
+    /// [`Self::queue_send_reserved`] keeping the typed [`ProducerError`] (issue #935), so a
+    /// runtime can tell a closed producer from an oversized message. The reservation is
+    /// released after the per-slot guard is gone, exactly like the untyped variant.
+    ///
+    /// # Errors
+    ///
+    /// [`ProducerError::Closed`] once the producer is closed or terminally failed,
+    /// [`ProducerError::MessageTooLarge`] for an oversized message with chunking disabled.
+    pub fn try_queue_send_reserved(
+        &self,
+        msg: OutgoingMessage,
+        reservation: MemoryReservation,
+        publish_time_ms: u64,
+        now: std::time::Instant,
+    ) -> Result<SequenceId, ProducerError> {
         let mut reservation = reservation;
         let queued = {
             let mut state = self.state.lock();
@@ -484,7 +510,32 @@ impl ProducerSlot {
         };
         drop(reservation);
         queued
-            .map_err(|_| crate::error::ProtocolError::InvariantViolation("producer rejected send"))
+    }
+
+    /// The typed terminal failure recorded when the broker terminally rejected this
+    /// producer's re-attach (issue #935), or `None`. Per-slot read.
+    #[must_use]
+    pub fn terminal_failure(&self) -> Option<crate::error::TerminalFailure> {
+        self.state.lock().terminal_detail.clone()
+    }
+
+    /// Lifecycle state of this producer (issue #935). Per-slot read.
+    #[must_use]
+    pub fn handle_state(&self) -> crate::HandleState {
+        let state = self.state.lock();
+        if let Some(failure) = &state.terminal_detail {
+            return crate::HandleState::Terminated(failure.clone());
+        }
+        if state.closed {
+            return crate::HandleState::Closed;
+        }
+        if self.is_routing_ready() {
+            return crate::HandleState::Ready;
+        }
+        crate::HandleState::Reattaching {
+            attempts: state.transient_open_attempts,
+            last_error: state.last_open_error.clone(),
+        }
     }
 
     /// Force a batch flush. Takes only the per-slot mutex.
@@ -749,6 +800,8 @@ impl ProducerState {
             open_request_id: None,
             transient_open_attempts: 0,
             last_open_error: None,
+            terminal_detail: None,
+            reattach_immediately: false,
             total_msgs_sent: 0,
             total_bytes_sent: 0,
             total_send_failed: 0,
