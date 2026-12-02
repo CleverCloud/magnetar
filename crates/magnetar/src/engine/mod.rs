@@ -313,9 +313,14 @@ pub trait ProducerApi: 'static + Send + Sync {
         None
     }
 
-    /// `true` once the broker terminally failed this producer (see
-    /// [`Self::terminal_failure`]). Every later send fails with that cause; recreate the
-    /// producer.
+    /// `true` once this producer can never send again because of the broker or the connection.
+    ///
+    /// Either the broker terminally failed it — [`Self::terminal_failure`] is `Some` and every
+    /// later send fails with that cause — or, on the built-in engines, its connection is gone
+    /// for good with no driver left to reconnect it, in which case [`Self::terminal_failure`]
+    /// is `None` and sends fail with the engine's connection-closed error (`PeerClosed`).
+    /// Either way, recreate the producer. A user close is reported by [`Self::is_closed`]
+    /// instead. The default reports only the first case.
     fn is_terminal(&self) -> bool {
         self.terminal_failure().is_some()
     }

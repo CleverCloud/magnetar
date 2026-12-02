@@ -90,8 +90,9 @@ pub enum TerminalFailureKind {
     TopicTerminated,
     /// The broker reported `ProducerFenced` on a producer re-attach.
     ProducerFenced,
-    /// The opt-in `established_reattach_limit` was exhausted. The code and message carry the
-    /// last broker error.
+    /// The opt-in `established_reattach_limit` was exhausted or, for a scalable `segment://`
+    /// child, its bounded `OperationRetryConfig::max_retries` budget was. The code and message
+    /// carry the last broker error.
     ReattachLimitExceeded,
     /// Any other terminal rejection: a non-retryable code on a bounded (scalable segment)
     /// handle, or a direct proto-level terminalization.
