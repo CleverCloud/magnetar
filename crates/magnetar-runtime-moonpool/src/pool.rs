@@ -46,6 +46,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use magnetar_proto::ConnectionConfig;
+use magnetar_proto::lookup::{BrokerIdentity, RouteTarget};
 use moonpool_core::{Providers, TaskProvider, TimeError, TimeProvider};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
@@ -100,6 +101,11 @@ pub(crate) struct ConnectionFactory<P: Providers> {
     /// broker hostname. The current pooled constructor is plaintext-only, so
     /// it records Pulsar's plaintext default (`6650`).
     pub(crate) schemeless_default_port: u16,
+    /// The owning client's routing, stamped on every connection the pool opens so the retry
+    /// leg of an established handle on it can re-home the handle (issue #935, ADR-0157). Set
+    /// once by [`ProxyConnectionPool::set_routing`]; shared by every factory snapshot a dial
+    /// task clones. Mirrors the tokio factory's field of the same name.
+    pub(crate) routing: Arc<std::sync::OnceLock<std::sync::Weak<dyn crate::client::OwnerRouting>>>,
 }
 
 impl<P: Providers> std::fmt::Debug for ConnectionFactory<P> {
@@ -254,6 +260,18 @@ impl<P: Providers> ProxyConnectionPool<P> {
 
     pub(crate) fn set_established_reattach_limit(&self, limit: Option<u32>) {
         *self.factory.established_reattach_limit.lock() = limit;
+    }
+
+    /// Hand the pool its client's routing, once, before any entry is opened.
+    pub(crate) fn set_routing(&self, routing: std::sync::Weak<dyn crate::client::OwnerRouting>) {
+        let _ = self.factory.routing.set(routing);
+    }
+
+    /// The [`BrokerIdentity`] of the connection `route` names, through the one rule
+    /// [`magnetar_proto::lookup::target_identity`] that owner resolution also applies.
+    fn route_identity(&self, route: RouteTarget<'_>) -> Option<BrokerIdentity> {
+        let bootstrap = crate::transport::split_host_port(&self.factory.addr).ok()?;
+        magnetar_proto::lookup::target_identity(route, bootstrap, None, true)
     }
 }
 
@@ -436,6 +454,39 @@ pub(crate) async fn get_or_open<P>(
 where
     P: Providers + Send + Sync,
 {
+    // Issue #935 (ADR-0157): the entry is named by the route that asked for it, exactly as
+    // `magnetar_proto::lookup::target_identity` names a lookup answer — a proxied entry is its
+    // backend broker even when it dials the bootstrap address with the bootstrap's own
+    // `proxy_to_broker_url`. Mirrors the tokio pool.
+    let identity = match proxy_to_broker_url.as_deref() {
+        Some(broker_url) => pool.route_identity(RouteTarget::Proxy(broker_url)),
+        None => crate::transport::split_host_port(physical)
+            .ok()
+            .and_then(|direct| pool.route_identity(RouteTarget::Direct(Some(direct)))),
+    };
+    get_or_open_as(
+        pool,
+        logical,
+        physical,
+        proxy_to_broker_url,
+        identity,
+        index,
+    )
+    .await
+}
+
+/// [`get_or_open`] for an entry whose [`BrokerIdentity`] the caller already knows.
+async fn get_or_open_as<P>(
+    pool: Arc<ProxyConnectionPool<P>>,
+    logical: &str,
+    physical: &str,
+    proxy_to_broker_url: Option<String>,
+    identity: Option<BrokerIdentity>,
+    index: usize,
+) -> Result<Arc<ConnectionShared>, EngineError>
+where
+    P: Providers + Send + Sync,
+{
     if pool.closed.load(Ordering::Acquire) {
         return Err(pool_closed_error());
     }
@@ -491,6 +542,7 @@ where
                 pool.clone(),
                 physical.to_owned(),
                 proxy_to_broker_url,
+                identity,
                 key.clone(),
                 entry,
                 handles.handles(),
@@ -536,7 +588,10 @@ where
 {
     let authority = pool.factory.addr.clone();
     let proxy = pool.factory.bootstrap_config.proxy_to_broker_url.clone();
-    get_or_open(pool, &authority, &authority, proxy, index).await
+    // A replica of the bootstrap connection reaches the bootstrap broker, whatever
+    // `proxy_to_broker_url` the bootstrap carries (issue #935, ADR-0157).
+    let identity = Some(BrokerIdentity::Bootstrap);
+    get_or_open_as(pool, &authority, &authority, proxy, identity, index).await
 }
 
 /// Spawn the dial + handshake + supervised-driver task through the Moonpool [`TaskProvider`].
@@ -547,6 +602,7 @@ fn spawn_dial<P>(
     pool: Arc<ProxyConnectionPool<P>>,
     physical: String,
     proxy_to_broker_url: Option<String>,
+    identity: Option<BrokerIdentity>,
     key: PoolKey,
     expected_entry: Arc<EntryState>,
     pending: PendingDial,
@@ -565,7 +621,7 @@ fn spawn_dial<P>(
         let operation_timeout = factory.bootstrap_config.operation_timeout;
         let build = time.timeout(
             operation_timeout,
-            build_entry_async::<P>(&factory, &physical, proxy_to_broker_url),
+            build_entry_async::<P>(&factory, &physical, proxy_to_broker_url, identity),
         );
         let mut build = std::pin::pin!(build);
         let cancelled = pending.cancel.notified();
@@ -665,6 +721,7 @@ async fn build_entry_async<P: Providers>(
     factory: &ConnectionFactory<P>,
     physical: &str,
     proxy_to_broker_url: Option<String>,
+    identity: Option<BrokerIdentity>,
 ) -> Result<(Arc<ConnectionShared>, DriverHandle), EngineError> {
     // Per-entry ConnectionConfig: clone the bootstrap, override the
     // `proxy_to_broker_url` according to the routing shape:
@@ -716,6 +773,14 @@ async fn build_entry_async<P: Providers>(
         .inner
         .lock()
         .set_handle_id_allocator(factory.handle_ids.clone());
+    // Issue #935 (ADR-0157): the broker this entry reaches, and the routing its handles'
+    // retry legs resolve owners through.
+    if let Some(identity) = identity {
+        let _ = shared.broker_identity.set(identity);
+    }
+    if let Some(routing) = factory.routing.get() {
+        let _ = shared.routing.set(routing.clone());
+    }
     // `None` — the spawned task wraps this whole build in the single
     // provider-owned operation timeout, so handshake reads remain bounded
     // without arming a second timer inside `handshake_plain`.
@@ -736,7 +801,7 @@ async fn build_entry_async<P: Providers>(
     // re-dials that broker on a drop, so its supervisor must not consult the provider: the redial
     // would land on the service URL while the pool still files the entry under its own broker
     // (ADR-0039, DIRECT amendment). This is the complement of the bootstrap-equality bypass of
-    // `Client::resolve_direct_broker`, which sends a lookup that resolves to the service address
+    // `Routing::resolve_direct_broker`, which sends a lookup that resolves to the service address
     // to the bootstrap instead of to a DIRECT entry. Mirrors the tokio pool's `build_entry`.
     let dials_service_url = physical == factory.addr;
     let ctx = ReconnectContext {
@@ -810,6 +875,7 @@ mod tests {
             service_url_provider: None,
             dns_resolver: None,
             schemeless_default_port: 6650,
+            routing: Arc::default(),
         }
     }
 

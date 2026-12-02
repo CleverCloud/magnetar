@@ -25,7 +25,8 @@ use bytes::{Bytes, BytesMut};
 use magnetar_proto::producer::OutgoingMessage;
 use magnetar_proto::{
     ConnectionConfig, CreateProducerRequest, FrameError, HandleState, OperationRetryConfig,
-    SubscribeRequest, TerminalFailureKind, decode_one, encode_command, encode_payload, pb,
+    RequestId, SubscribeRequest, TerminalFailureKind, decode_one, encode_command, encode_payload,
+    pb,
 };
 use magnetar_runtime_tokio::{Client, ClientError};
 use parking_lot::Mutex;
@@ -419,6 +420,26 @@ async fn connect(script: &Arc<Script>, limit: Option<u32>) -> Client {
     .with_established_reattach_limit(limit)
 }
 
+/// A client whose retry legs resolve the owner through its routing (`routed`), or a
+/// `from_socket` client with no routing, whose legs look the topic up on their own connection.
+async fn connect_shape(script: &Arc<Script>, routed: bool) -> Client {
+    if routed {
+        return connect(script, None).await;
+    }
+    let url = spawn_broker(script.clone()).await;
+    let socket = tokio::net::TcpStream::connect(url.trim_start_matches("pulsar://"))
+        .await
+        .expect("dial the scripted broker");
+    tokio::time::timeout(
+        HANG_GUARD,
+        Client::from_socket(socket, ConnectionConfig::default()),
+    )
+    .await
+    .expect("connect did not time out")
+    .expect("connect ok")
+    .with_operation_retry(policy())
+}
+
 async fn open(
     client: &Client,
     topic: &str,
@@ -460,6 +481,35 @@ fn script_with(f: impl FnOnce(&Script)) -> Arc<Script> {
 
 fn rejects(code: pb::ServerError, n: usize) -> VecDeque<pb::ServerError> {
     std::iter::repeat_n(code, n).collect()
+}
+
+/// The request id of the lookup a retry leg just issued on `shared` — the connection's most
+/// recent request — asserted still pending (the broker leaves it unanswered).
+fn pending_leg_lookup(shared: &magnetar_runtime_tokio::ConnectionShared) -> RequestId {
+    let conn = shared.inner.lock();
+    let lookup = RequestId(conn.peek_next_request_id_for_test() - 1);
+    assert!(
+        conn.has_pending_request_for_test(lookup),
+        "the leg's lookup is pending"
+    );
+    lookup
+}
+
+/// Require that the leg which issued `lookup` ended promptly: its pending lookup is dropped
+/// with it well before the 30 s `operation_timeout` that would otherwise end the wait. A leg
+/// still parked on the blackholed lookup keeps the request registered, so this, unlike the
+/// absence of a later re-attach, fails when the leg is not cancelled.
+async fn assert_leg_lookup_dropped(
+    shared: &magnetar_runtime_tokio::ConnectionShared,
+    lookup: RequestId,
+) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while shared.inner.lock().has_pending_request_for_test(lookup) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the cancelled leg dropped its pending lookup");
 }
 
 async fn wait_for(mut predicate: impl FnMut() -> bool) {
@@ -760,97 +810,113 @@ async fn close_consumer_with_assigned_url_resubscribes_established_consumer() {
 /// no longer strands the producer: both feed the policy point and the leg loops.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retry_leg_survives_unexpected_lookup_outcome() {
-    let script = script_with(|s| {
-        *s.close_producer.lock() = Some(None);
-        *s.producer_rejects.lock() = rejects(pb::ServerError::ServiceNotReady, 1);
-        *s.leg_lookups.lock() = VecDeque::from([
-            LegLookup::Unexpected,
-            LegLookup::Error(pb::ServerError::ServiceNotReady),
-        ]);
-    });
-    let client = connect(&script, None).await;
-    let producer = open(
-        &client,
-        "persistent://public/default/strand-935-tokio",
-        None,
-    )
-    .await;
-    tokio::time::timeout(HANG_GUARD, producer.send(outgoing(b"first")))
-        .await
-        .expect("first send did not time out")
-        .expect("first send ok");
-    tokio::time::timeout(HANG_GUARD, producer.send(outgoing(b"after-strand")))
-        .await
-        .expect("send WEDGED: the unexpected lookup outcome stranded the producer")
-        .expect("the leg recovers after its lookup failures");
-    assert!(script.leg_lookups.lock().is_empty());
-    assert_eq!(producer.state(), HandleState::Ready);
-    client.close().await;
+    // Both leg shapes: a routed client resolves the owner through its routing, an
+    // unrouted one looks the topic up on its own connection.
+    for routed in [true, false] {
+        let script = script_with(|s| {
+            *s.close_producer.lock() = Some(None);
+            *s.producer_rejects.lock() = rejects(pb::ServerError::ServiceNotReady, 1);
+            *s.leg_lookups.lock() = VecDeque::from([
+                LegLookup::Unexpected,
+                LegLookup::Error(pb::ServerError::ServiceNotReady),
+            ]);
+        });
+        let client = connect_shape(&script, routed).await;
+        let producer = open(
+            &client,
+            "persistent://public/default/strand-935-tokio",
+            None,
+        )
+        .await;
+        tokio::time::timeout(HANG_GUARD, producer.send(outgoing(b"first")))
+            .await
+            .expect("first send did not time out")
+            .expect("first send ok");
+        tokio::time::timeout(HANG_GUARD, producer.send(outgoing(b"after-strand")))
+            .await
+            .expect("send WEDGED: the unexpected lookup outcome stranded the producer")
+            .expect("the leg recovers after its lookup failures");
+        assert!(script.leg_lookups.lock().is_empty());
+        assert_eq!(producer.state(), HandleState::Ready);
+        client.close().await;
+    }
 }
 
 /// A retry-leg lookup answered `TopicNotFound` is terminal and typed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retry_leg_lookup_topic_not_found_terminalizes() {
-    let script = script_with(|s| {
-        *s.close_producer.lock() = Some(None);
-        *s.producer_rejects.lock() = rejects(pb::ServerError::ServiceNotReady, 1);
-        *s.leg_lookups.lock() = VecDeque::from([LegLookup::Error(pb::ServerError::TopicNotFound)]);
-    });
-    let client = connect(&script, None).await;
-    let producer = open(
-        &client,
-        "persistent://public/default/lookup-gone-935-tokio",
-        None,
-    )
-    .await;
-    tokio::time::timeout(HANG_GUARD, producer.send(outgoing(b"first")))
-        .await
-        .expect("first send did not time out")
-        .expect("first send ok");
-    match tokio::time::timeout(HANG_GUARD, producer.send(outgoing(b"in-flight")))
-        .await
-        .expect("send did not hang")
-    {
-        Err(ClientError::Terminated(failure)) => {
-            assert_eq!(failure.kind, TerminalFailureKind::TopicNotFound);
+    // Both leg shapes: a routed client resolves the owner through its routing, an
+    // unrouted one looks the topic up on its own connection.
+    for routed in [true, false] {
+        let script = script_with(|s| {
+            *s.close_producer.lock() = Some(None);
+            *s.producer_rejects.lock() = rejects(pb::ServerError::ServiceNotReady, 1);
+            *s.leg_lookups.lock() =
+                VecDeque::from([LegLookup::Error(pb::ServerError::TopicNotFound)]);
+        });
+        let client = connect_shape(&script, routed).await;
+        let producer = open(
+            &client,
+            "persistent://public/default/lookup-gone-935-tokio",
+            None,
+        )
+        .await;
+        tokio::time::timeout(HANG_GUARD, producer.send(outgoing(b"first")))
+            .await
+            .expect("first send did not time out")
+            .expect("first send ok");
+        match tokio::time::timeout(HANG_GUARD, producer.send(outgoing(b"in-flight")))
+            .await
+            .expect("send did not hang")
+        {
+            Err(ClientError::Terminated(failure)) => {
+                assert_eq!(failure.kind, TerminalFailureKind::TopicNotFound);
+            }
+            other => panic!("expected a typed TopicNotFound, got {other:?}"),
         }
-        other => panic!("expected a typed TopicNotFound, got {other:?}"),
+        client.close().await;
     }
-    client.close().await;
 }
 
-/// A user close while the retry leg's lookup is still pending ends the leg: it re-issues
+/// A user close while the retry leg's lookup is still pending ends the leg at once: the leg
+/// drops its pending lookup instead of waiting out the `operation_timeout`, and re-issues
 /// nothing on the closed producer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn user_close_cancels_a_pending_retry_leg_lookup() {
-    let script = script_with(|s| {
-        *s.close_producer.lock() = Some(None);
-        *s.producer_rejects.lock() = rejects(pb::ServerError::ServiceNotReady, 1);
-        *s.leg_lookups.lock() = VecDeque::from([LegLookup::Blackhole]);
-    });
-    let client = connect(&script, None).await;
-    let producer = open(
-        &client,
-        "persistent://public/default/leg-cancel-935-tokio",
-        None,
-    )
-    .await;
-    tokio::time::timeout(HANG_GUARD, producer.send(outgoing(b"first")))
-        .await
-        .expect("first send did not time out")
-        .expect("first send ok");
-    wait_for(|| script.lookups.load(Ordering::SeqCst) >= 2).await;
-    tokio::time::timeout(HANG_GUARD, producer.close())
-        .await
-        .expect("close did not hang")
-        .expect("close ok");
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(
-        script.producer_opens.lock().len(),
-        2,
-        "the cancelled leg re-issues nothing: the initial open and the rejected re-attach"
-    );
-    client.close().await;
+    // Both leg shapes: a routed client resolves the owner through its routing, an
+    // unrouted one looks the topic up on its own connection.
+    for routed in [true, false] {
+        let script = script_with(|s| {
+            *s.close_producer.lock() = Some(None);
+            *s.producer_rejects.lock() = rejects(pb::ServerError::ServiceNotReady, 1);
+            *s.leg_lookups.lock() = VecDeque::from([LegLookup::Blackhole]);
+        });
+        let client = connect_shape(&script, routed).await;
+        let producer = open(
+            &client,
+            "persistent://public/default/leg-cancel-935-tokio",
+            None,
+        )
+        .await;
+        tokio::time::timeout(HANG_GUARD, producer.send(outgoing(b"first")))
+            .await
+            .expect("first send did not time out")
+            .expect("first send ok");
+        wait_for(|| script.lookups.load(Ordering::SeqCst) >= 2).await;
+        let leg_lookup = pending_leg_lookup(client.shared());
+        tokio::time::timeout(HANG_GUARD, producer.close())
+            .await
+            .expect("close did not hang")
+            .expect("close ok");
+        assert_leg_lookup_dropped(client.shared(), leg_lookup).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            script.producer_opens.lock().len(),
+            2,
+            "the cancelled leg re-issues nothing: the initial open and the rejected re-attach"
+        );
+        client.close().await;
+    }
 }
 
 /// A scalable segment child keeps the bounded ADR-0080 policy: its leg counts an unexpected

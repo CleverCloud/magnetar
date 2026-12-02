@@ -705,7 +705,15 @@ async fn run_retry_leg<T: TimeProvider>(
                 return;
             }
         } else {
-            match resolve_established_leg(shared, &topic, req).await {
+            // A client connection resolves the owner the way an open does and may re-home the
+            // handle; a connection without routing (a pool-less client, a hand-built
+            // connection, or a dropped client) looks the topic up on itself and re-issues in
+            // place. 1:1 with the tokio engine.
+            let step = match shared.routing.get().and_then(std::sync::Weak::upgrade) {
+                Some(routing) => resolve_owner_then(shared, &*routing, &topic, req).await,
+                None => resolve_established_leg(shared, &topic, req).await,
+            };
+            match step {
                 LegStep::Reissue => {}
                 LegStep::Retry(next) => {
                     delay = next;
@@ -770,6 +778,183 @@ async fn resolve_established_leg(
         }
     };
     note_leg_lookup_failure(shared, req, code, &message)
+}
+
+/// Owner-resolution step of an established (non-segment) leg on a client connection (issue
+/// #935, ADR-0157).
+///
+/// Runs the client's authoritative lookup with its redirect chase — a `Redirected` answer is
+/// followed, never terminal — on the client's provider clock, while staying cancellable
+/// through this connection's cancellation pulse like any leg. An owner that is the broker this
+/// connection reaches re-issues in place; any other owner re-homes the handle there
+/// ([`relocate_handle`]). A failed lookup feeds the policy point, where only `TopicNotFound`
+/// is terminal. Mirror of the tokio engine.
+async fn resolve_owner_then(
+    shared: &Arc<ConnectionShared>,
+    routing: &dyn crate::client::OwnerRouting,
+    topic: &str,
+    req: RetryRequest,
+) -> LegStep {
+    let owner = routing.resolve_owner(shared, topic);
+    tokio::pin!(owner);
+    let resolved = loop {
+        let cancelled = shared.operation_cancel_notify.notified();
+        tokio::pin!(cancelled);
+        cancelled.as_mut().enable();
+        if retry_request_topic(&shared.inner.lock(), req).is_none() {
+            return LegStep::Abort;
+        }
+        moonpool_core::select! {
+            biased;
+            () = cancelled.as_mut() => {}
+            resolved = owner.as_mut() => break resolved,
+        }
+    };
+    match resolved {
+        Ok(None) => {
+            tracing::debug!(%topic, "retry-path owner lookup resolved to this broker");
+            LegStep::Reissue
+        }
+        Ok(Some(owner)) => relocate_handle(shared, &owner, req, routing, topic),
+        Err(error) => {
+            let (code, message) = match error {
+                crate::client::ClientError::Broker { code, message } => (code, message),
+                other => (-1, format!("retry-path owner lookup failed: {other}")),
+            };
+            note_leg_lookup_failure(shared, req, code, &message)
+        }
+    }
+}
+
+/// A handle in transit between two connections.
+enum Transfer {
+    Producer(magnetar_proto::ProducerTransfer),
+    Consumer(magnetar_proto::ConsumerTransfer),
+}
+
+/// Move an established handle from `from` to `to`, the connection of its topic's new owner
+/// (issue #935, ADR-0157). Mirror of the tokio engine's `relocate_handle`.
+///
+/// 0. A destination that is `from` itself re-issues in place. Owner resolution compares broker
+///    identities, and routing can still land on `from`; locking its mutex twice would deadlock this
+///    task and every handle on the connection, so nothing is moved.
+/// 1. The handle's binding comes from the client's registry. A handle not registered yet (its open
+///    has not returned) re-issues in place, like a pre-#935 leg.
+/// 2. Both connection mutexes are taken in ascending address order. This is the only place in the
+///    engine that holds two of them (ADR-0038, amended by ADR-0157), which the test
+///    `only_relocate_handle_holds_two_connection_guards` checks against the source; per-slot locks
+///    come only below both, and nothing else is held.
+/// 3. `from` releases the handle only while this leg's request is still its current open: a close,
+///    a terminal failure or a newer generation wins and ends the leg.
+/// 4. `to` adopts it, emitting the re-attach at once when handshaked. A refusal puts it back on
+///    `from` and re-issues there, so nothing is lost.
+/// 5. The binding is retargeted inside the same critical section, so a per-handle operation either
+///    ran on `from` before the move or runs on `to` after it.
+/// 6. With both mutexes released, the wakers the handle carried are woken and every waiter parked
+///    on `from` is pulsed, so each re-polls against `to`.
+///
+/// The adoption's open deadline is armed from `to`'s injected clock
+/// ([`ConnectionShared::now_instant`]), never a host clock (ADR-0011).
+fn relocate_handle(
+    from: &Arc<ConnectionShared>,
+    to: &Arc<ConnectionShared>,
+    req: RetryRequest,
+    routing: &dyn crate::client::OwnerRouting,
+    topic: &str,
+) -> LegStep {
+    if Arc::ptr_eq(from, to) {
+        return LegStep::Reissue;
+    }
+    let (kind, id) = match req {
+        RetryRequest::Producer(handle, _) => (crate::binding::HandleKind::Producer, handle.0),
+        RetryRequest::Consumer(handle, _) => (crate::binding::HandleKind::Consumer, handle.0),
+    };
+    let Some(binding) = routing.binding(kind, id) else {
+        return LegStep::Reissue;
+    };
+    let now = to.now_instant();
+    let moved = {
+        let mut order = [from, to];
+        order.sort_by_key(|shared| Arc::as_ptr(shared));
+        let mut guards = [order[0].inner.lock(), order[1].inner.lock()];
+        // Put `from`'s guard first whatever the lock order was.
+        guards.swap(0, usize::from(!Arc::ptr_eq(order[0], from)));
+        let [mut old, mut new] = guards;
+        let taken = match req {
+            RetryRequest::Producer(handle, failed_request_id) => old
+                .take_producer_for_rehome(handle, failed_request_id)
+                .map(Transfer::Producer),
+            RetryRequest::Consumer(handle, failed_request_id) => old
+                .take_consumer_for_rehome(handle, failed_request_id)
+                .map(Transfer::Consumer),
+        };
+        let Some(transfer) = taken else {
+            return LegStep::Abort;
+        };
+        let adopted = match transfer {
+            Transfer::Producer(transfer) => new
+                .adopt_producer(transfer, now)
+                .map(|(_, wakers)| wakers)
+                .map_err(Transfer::Producer),
+            Transfer::Consumer(transfer) => new
+                .adopt_consumer(transfer)
+                .map(|(_, wakers)| wakers)
+                .map_err(Transfer::Consumer),
+        };
+        match adopted {
+            Ok(wakers) => {
+                binding.retarget(to.clone());
+                Some(wakers)
+            }
+            Err(Transfer::Producer(transfer)) => {
+                old.restore_producer(transfer);
+                None
+            }
+            Err(Transfer::Consumer(transfer)) => {
+                old.restore_consumer(transfer);
+                None
+            }
+        }
+    };
+    let from_identity = format!("{:?}", from.broker_identity.get());
+    let to_identity = format!("{:?}", to.broker_identity.get());
+    let from_identity = crate::log_fields::truncate_broker_str(&from_identity);
+    let to_identity = crate::log_fields::truncate_broker_str(&to_identity);
+    let Some(wakers) = moved else {
+        tracing::warn!(
+            ?req,
+            topic,
+            from = from_identity,
+            to = to_identity,
+            "new owner refused the established handle; re-attaching in place"
+        );
+        return LegStep::Reissue;
+    };
+    for waker in wakers {
+        waker.wake();
+    }
+    from.driver_waker.notify_waiters();
+    from.driver_waker.notify_one();
+    from.event_waker.notify_waiters();
+    from.operation_cancel_notify.notify_waiters();
+    to.driver_waker.notify_one();
+    match req {
+        RetryRequest::Producer(handle, _) => tracing::info!(
+            ?handle,
+            topic,
+            from = from_identity,
+            to = to_identity,
+            "established producer re-homed to the owning broker"
+        ),
+        RetryRequest::Consumer(handle, _) => tracing::info!(
+            ?handle,
+            topic,
+            from = from_identity,
+            to = to_identity,
+            "established consumer re-homed to the owning broker"
+        ),
+    }
+    LegStep::Abort
 }
 
 /// Feed a failed leg lookup to the proto policy point under one lock acquisition.
@@ -2315,6 +2500,7 @@ mod tests {
         lookup_then, notify_retry_generation_replaced, spawn_retry_leg, strip_url_to_host_port,
         terminalize_retry_request,
     };
+    use crate::client::OwnerRouting as _;
     use crate::producer::Producer;
     use crate::{ConnectionShared, EngineError};
 
@@ -3173,5 +3359,788 @@ mod tests {
             strip_url_to_host_port("pulsar://[::1]?tls=false").as_deref(),
             Some("[::1]:6650"),
         );
+    }
+
+    /// A single-message publish of `payload`.
+    fn rehome_outgoing(payload: &'static [u8]) -> magnetar_proto::producer::OutgoingMessage {
+        magnetar_proto::producer::OutgoingMessage {
+            payload: Bytes::from_static(payload),
+            metadata: pb::MessageMetadata::default(),
+            uncompressed_size: payload.len() as u32,
+            num_messages: 1,
+            txn_id: None,
+            source_message_id: None,
+        }
+    }
+
+    /// A connection whose handshake completed, numbering handles from `ids`.
+    fn rehome_connection(
+        ids: &Arc<magnetar_proto::HandleIdAllocator>,
+        identity: magnetar_proto::lookup::BrokerIdentity,
+    ) -> Arc<ConnectionShared> {
+        let shared = ConnectionShared::new(ConnectionConfig::default());
+        let _ = shared.broker_identity.set(identity);
+        let mut conn = shared.inner.lock();
+        conn.set_handle_id_allocator(ids.clone());
+        conn.begin_handshake().expect("handshake");
+        rehome_feed(
+            &mut conn,
+            &pb::BaseCommand {
+                r#type: pb::base_command::Type::Connected as i32,
+                connected: Some(pb::CommandConnected {
+                    server_version: "magnetar-test".to_owned(),
+                    protocol_version: Some(21),
+                    max_message_size: Some(5 * 1024 * 1024),
+                    feature_flags: Some(pb::FeatureFlags::default()),
+                }),
+                ..Default::default()
+            },
+        );
+        drop(conn);
+        shared
+    }
+
+    fn rehome_feed(conn: &mut magnetar_proto::Connection, command: &pb::BaseCommand) {
+        let mut frame = BytesMut::new();
+        encode_command(&mut frame, command).expect("encode");
+        conn.handle_bytes(Instant::now(), &frame).expect("handle");
+        while conn.poll_event().is_some() {}
+        let _ = conn.poll_transmit();
+    }
+
+    fn rehome_error(request_id: u64) -> pb::BaseCommand {
+        pb::BaseCommand {
+            r#type: pb::base_command::Type::Error as i32,
+            error: Some(pb::CommandError {
+                request_id,
+                error: pb::ServerError::ServiceNotReady as i32,
+                message: "not served by this instance".to_owned(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// An established producer whose broker closed it and rejected the in-place re-attach:
+    /// the state a retry leg relocates. Returns the handle and the failed request id.
+    fn rejected_reattach_producer(
+        shared: &Arc<ConnectionShared>,
+    ) -> (magnetar_proto::ProducerHandle, magnetar_proto::RequestId) {
+        let mut conn = shared.inner.lock();
+        let open = conn.peek_next_request_id_for_test();
+        let handle = conn.create_producer(CreateProducerRequest {
+            topic: "persistent://public/default/rehome-producer".to_owned(),
+            ..Default::default()
+        });
+        rehome_feed(
+            &mut conn,
+            &pb::BaseCommand {
+                r#type: pb::base_command::Type::ProducerSuccess as i32,
+                producer_success: Some(pb::CommandProducerSuccess {
+                    request_id: open,
+                    producer_name: "rehome".to_owned(),
+                    last_sequence_id: Some(-1),
+                    producer_ready: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let reattach = conn.peek_next_request_id_for_test();
+        rehome_feed(
+            &mut conn,
+            &pb::BaseCommand {
+                r#type: pb::base_command::Type::CloseProducer as i32,
+                close_producer: Some(pb::CommandCloseProducer {
+                    producer_id: handle.0,
+                    request_id: 0,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        rehome_feed(&mut conn, &rehome_error(reattach));
+        (handle, magnetar_proto::RequestId(reattach))
+    }
+
+    /// Consumer twin of [`rejected_reattach_producer`].
+    fn rejected_resubscribe_consumer(
+        shared: &Arc<ConnectionShared>,
+    ) -> (magnetar_proto::ConsumerHandle, magnetar_proto::RequestId) {
+        let mut conn = shared.inner.lock();
+        let subscribe = conn.peek_next_request_id_for_test();
+        let handle = conn.subscribe(SubscribeRequest {
+            topic: "persistent://public/default/rehome-consumer".to_owned(),
+            subscription: "rehome".to_owned(),
+            sub_type: pb::command_subscribe::SubType::Exclusive,
+            ..Default::default()
+        });
+        rehome_feed(
+            &mut conn,
+            &pb::BaseCommand {
+                r#type: pb::base_command::Type::Success as i32,
+                success: Some(pb::CommandSuccess {
+                    request_id: subscribe,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let resubscribe = conn.peek_next_request_id_for_test();
+        rehome_feed(
+            &mut conn,
+            &pb::BaseCommand {
+                r#type: pb::base_command::Type::CloseConsumer as i32,
+                close_consumer: Some(pb::CommandCloseConsumer {
+                    consumer_id: handle.0,
+                    request_id: 0,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        rehome_feed(&mut conn, &rehome_error(resubscribe));
+        (handle, magnetar_proto::RequestId(resubscribe))
+    }
+
+    /// Issue #935 (ADR-0157): a leg whose owner lookup names another broker moves the
+    /// handle there — slot, send outcome and waker included — retargets its binding, and
+    /// re-attaches it on the new connection with the same id.
+    #[test]
+    fn retry_leg_rehomes_when_identity_differs() {
+        use magnetar_proto::lookup::BrokerIdentity;
+
+        let ids = Arc::new(magnetar_proto::HandleIdAllocator::new());
+        let a = rehome_connection(&ids, BrokerIdentity::Bootstrap);
+        let b = rehome_connection(
+            &ids,
+            BrokerIdentity::Direct {
+                host: "broker-b".to_owned(),
+                port: 6650,
+            },
+        );
+        assert_ne!(a.broker_identity.get(), b.broker_identity.get());
+        let routing = crate::client::Routing::<TokioProviders>::for_test(a.clone());
+        let (producer, producer_failed) = rejected_reattach_producer(&a);
+        let (consumer, consumer_failed) = rejected_resubscribe_consumer(&a);
+        let producer_slot = a.inner.lock().producer(producer).cloned().expect("slot");
+        let consumer_slot = a.inner.lock().consumer(consumer).cloned().expect("slot");
+        let user_producer = Producer::<TokioProviders>::assemble(
+            a.clone(),
+            producer,
+            producer_slot,
+            CompressionKind::None,
+            None,
+        );
+        let user_consumer = crate::Consumer::<TokioProviders>::assemble(
+            a.clone(),
+            consumer,
+            consumer_slot,
+            None,
+            crate::tokio_sleep_provider(),
+        );
+        routing.register_binding(
+            crate::binding::HandleKind::Producer,
+            producer.0,
+            &user_producer.binding,
+        );
+        routing.register_binding(
+            crate::binding::HandleKind::Consumer,
+            consumer.0,
+            &user_consumer.binding,
+        );
+        // A send queued while detached (its waker rides the queued op, which moves with the
+        // slot) and a receive parked on the old connection (its waker is handed back by the
+        // adoption and woken once both mutexes are released).
+        let mut send = std::pin::pin!(user_producer.send(rehome_outgoing(b"moved")));
+        let mut receive = std::pin::pin!(user_consumer.receive());
+        let woken = Arc::new(Counter(AtomicUsize::new(0)));
+        let waker: Waker = Arc::clone(&woken).into();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(send.as_mut().poll(&mut cx).is_pending());
+        assert!(receive.as_mut().poll(&mut cx).is_pending());
+
+        for (request, topic) in [
+            (
+                RetryRequest::Producer(producer, producer_failed),
+                "persistent://public/default/rehome-producer",
+            ),
+            (
+                RetryRequest::Consumer(consumer, consumer_failed),
+                "persistent://public/default/rehome-consumer",
+            ),
+        ] {
+            assert!(matches!(
+                super::relocate_handle(&a, &b, request, &*routing, topic),
+                super::LegStep::Abort
+            ));
+        }
+
+        assert_eq!(
+            woken.0.load(Ordering::SeqCst),
+            1,
+            "the parked receive was woken"
+        );
+        assert!(a.inner.lock().producer(producer).is_none());
+        assert!(a.inner.lock().consumer(consumer).is_none());
+        assert!(b.inner.lock().producer(producer).is_some());
+        assert!(b.inner.lock().consumer(consumer).is_some());
+        assert_eq!(user_producer.binding.generation(), 1);
+        assert_eq!(user_consumer.binding.generation(), 1);
+        assert!(Arc::ptr_eq(&user_producer.binding.current(), &b));
+        assert!(Arc::ptr_eq(&user_consumer.binding.current(), &b));
+        let mut wire = b.inner.lock().poll_transmit();
+        let mut kinds = Vec::new();
+        while let Ok(frame) = decode_one(&mut wire) {
+            if let Some(open) = frame.command.producer {
+                assert_eq!(open.producer_id, producer.0, "same client-wide id on B");
+                assert_eq!(open.epoch, Some(2), "epoch + 1 over the rejected re-attach");
+            }
+            if let Some(subscribe) = frame.command.subscribe {
+                assert_eq!(subscribe.consumer_id, consumer.0);
+            }
+            kinds.push(frame.command.r#type);
+        }
+        assert!(kinds.contains(&(pb::base_command::Type::Producer as i32)));
+        assert!(kinds.contains(&(pb::base_command::Type::Subscribe as i32)));
+        // Both now poll against B, where they wait for the re-attach.
+        assert!(send.as_mut().poll(&mut cx).is_pending());
+        assert!(receive.as_mut().poll(&mut cx).is_pending());
+    }
+
+    /// Issue #935 (ADR-0157): a destination that refuses the handle gets nothing; the handle
+    /// is restored on its old connection with its open generation, where the in-place
+    /// re-issue still applies. A leg that lost currency, or a handle whose binding is not
+    /// registered, never moves anything.
+    #[test]
+    fn relocate_restores_on_adopt_refusal() {
+        use magnetar_proto::lookup::BrokerIdentity;
+
+        let ids = Arc::new(magnetar_proto::HandleIdAllocator::new());
+        let a = rehome_connection(&ids, BrokerIdentity::Bootstrap);
+        // Never handshaked: no rebuild would ever open an adopted handle there.
+        let b = ConnectionShared::new(ConnectionConfig::default());
+        let routing = crate::client::Routing::<TokioProviders>::for_test(a.clone());
+        let (producer, producer_failed) = rejected_reattach_producer(&a);
+        let (consumer, consumer_failed) = rejected_resubscribe_consumer(&a);
+        let producer_slot = a.inner.lock().producer(producer).cloned().expect("slot");
+        let consumer_slot = a.inner.lock().consumer(consumer).cloned().expect("slot");
+        let user_producer = Producer::<TokioProviders>::assemble(
+            a.clone(),
+            producer,
+            producer_slot,
+            CompressionKind::None,
+            None,
+        );
+        let user_consumer = crate::Consumer::<TokioProviders>::assemble(
+            a.clone(),
+            consumer,
+            consumer_slot,
+            None,
+            crate::tokio_sleep_provider(),
+        );
+        let producer_request = RetryRequest::Producer(producer, producer_failed);
+        let consumer_request = RetryRequest::Consumer(consumer, consumer_failed);
+
+        // Not registered yet (its open has not returned): re-issue in place.
+        assert!(matches!(
+            super::relocate_handle(&a, &b, producer_request, &*routing, "topic"),
+            super::LegStep::Reissue
+        ));
+        routing.register_binding(
+            crate::binding::HandleKind::Producer,
+            producer.0,
+            &user_producer.binding,
+        );
+        routing.register_binding(
+            crate::binding::HandleKind::Consumer,
+            consumer.0,
+            &user_consumer.binding,
+        );
+        // A superseded leg takes nothing.
+        assert!(matches!(
+            super::relocate_handle(
+                &a,
+                &b,
+                RetryRequest::Producer(producer, magnetar_proto::RequestId(u64::MAX)),
+                &*routing,
+                "topic",
+            ),
+            super::LegStep::Abort
+        ));
+        for request in [producer_request, consumer_request] {
+            assert!(matches!(
+                super::relocate_handle(&a, &b, request, &*routing, "topic"),
+                super::LegStep::Reissue
+            ));
+        }
+
+        assert!(b.inner.lock().producer(producer).is_none());
+        assert!(b.inner.lock().consumer(consumer).is_none());
+        assert_eq!(user_producer.binding.generation(), 0);
+        assert_eq!(user_consumer.binding.generation(), 0);
+        let mut conn = a.inner.lock();
+        assert!(
+            conn.retry_producer_open_if_current(producer, producer_failed)
+                .is_some(),
+            "restored with its open generation"
+        );
+        assert!(
+            conn.retry_consumer_subscribe_if_current(consumer, consumer_failed)
+                .is_some()
+        );
+    }
+
+    /// Issue #935 (ADR-0157): a per-handle operation whose snapshot raced a move locks the
+    /// old connection, sees the generation change and runs on the new one.
+    #[test]
+    fn with_locked_retries_after_generation_change() {
+        let a = ConnectionShared::new(ConnectionConfig::default());
+        let b = ConnectionShared::new(ConnectionConfig::default());
+        let binding = crate::binding::HandleBinding::new(a.clone());
+        let mover = binding.clone();
+        let destination = b.clone();
+        binding
+            .after_snapshot
+            .arm(move || mover.retarget(destination));
+        let ran_on = binding.with_locked(|shared, _| shared.clone());
+        assert!(Arc::ptr_eq(&ran_on, &b));
+        assert_eq!(binding.generation(), 1);
+        let (shared, generation) = binding.snapshot();
+        assert!(Arc::ptr_eq(&shared, &b));
+        assert!(!binding.moved_since(generation));
+        assert!(format!("{binding:?}").contains("SnapshotHook"));
+    }
+
+    /// Issue #935 (ADR-0157): an owner whose identity differs from the stamp on the handle's
+    /// connection can still route back to that very connection. The move then has nothing to
+    /// do and must not lock the one mutex twice: the leg re-issues in place, and the handle,
+    /// its binding and its open generation stay where they were.
+    #[test]
+    fn relocate_onto_its_own_connection_reissues_in_place() {
+        use magnetar_proto::lookup::BrokerIdentity;
+
+        let ids = Arc::new(magnetar_proto::HandleIdAllocator::new());
+        let a = rehome_connection(&ids, BrokerIdentity::Bootstrap);
+        let routing = crate::client::Routing::<TokioProviders>::for_test(a.clone());
+        let (producer, producer_failed) = rejected_reattach_producer(&a);
+        let producer_slot = a.inner.lock().producer(producer).cloned().expect("slot");
+        let user_producer = Producer::<TokioProviders>::assemble(
+            a.clone(),
+            producer,
+            producer_slot,
+            CompressionKind::None,
+            None,
+        );
+        routing.register_binding(
+            crate::binding::HandleKind::Producer,
+            producer.0,
+            &user_producer.binding,
+        );
+        let request = RetryRequest::Producer(producer, producer_failed);
+
+        assert!(matches!(
+            super::relocate_handle(&a, &a.clone(), request, &*routing, "topic"),
+            super::LegStep::Reissue
+        ));
+
+        assert_eq!(user_producer.binding.generation(), 0);
+        assert!(Arc::ptr_eq(&user_producer.binding.current(), &a));
+        assert!(
+            a.inner
+                .lock()
+                .retry_producer_open_if_current(producer, producer_failed)
+                .is_some(),
+            "still on its connection with its open generation"
+        );
+    }
+
+    /// Issue #935 (ADR-0157): a re-home that lands between a flush's read of the binding and
+    /// the `Notified` it parks on must not strand the flush on the connection the producer
+    /// left. The move pulses only that old connection, before the `Notified` exists, and both
+    /// drivers take their own wake-ups; the flush has to notice the generation change and
+    /// park on the new owner, whose receipts are the ones that wake it.
+    #[test]
+    fn flush_follows_a_rehome_that_lands_before_it_parks() {
+        use magnetar_proto::lookup::BrokerIdentity;
+
+        let ids = Arc::new(magnetar_proto::HandleIdAllocator::new());
+        let a = rehome_connection(&ids, BrokerIdentity::Bootstrap);
+        let b = rehome_connection(
+            &ids,
+            BrokerIdentity::Direct {
+                host: "broker-b".to_owned(),
+                port: 6650,
+            },
+        );
+        let routing = crate::client::Routing::<TokioProviders>::for_test(a.clone());
+        let (producer, producer_failed) = rejected_reattach_producer(&a);
+        let producer_slot = a.inner.lock().producer(producer).cloned().expect("slot");
+        let user_producer = Producer::<TokioProviders>::assemble(
+            a.clone(),
+            producer,
+            producer_slot,
+            CompressionKind::None,
+            None,
+        );
+        routing.register_binding(
+            crate::binding::HandleKind::Producer,
+            producer.0,
+            &user_producer.binding,
+        );
+        let woken = Arc::new(Counter(AtomicUsize::new(0)));
+        let waker: Waker = Arc::clone(&woken).into();
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut send = std::pin::pin!(user_producer.send(rehome_outgoing(b"flushed")));
+        assert!(send.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(user_producer.pending_count(), 1);
+
+        // The flush snapshots the binding once to stage its batch, then once per wait round:
+        // the move lands right after the first wait-round snapshot.
+        let rearm = user_producer.binding.clone();
+        let (from, to) = (a.clone(), b.clone());
+        user_producer.binding.after_snapshot.arm(move || {
+            rearm.after_snapshot.arm(move || {
+                assert!(matches!(
+                    super::relocate_handle(
+                        &from,
+                        &to,
+                        RetryRequest::Producer(producer, producer_failed),
+                        &*routing,
+                        "persistent://public/default/rehome-producer",
+                    ),
+                    super::LegStep::Abort
+                ));
+                // Each driver takes the wake-up the move left it.
+                let mut idle = std::task::Context::from_waker(Waker::noop());
+                for shared in [&from, &to] {
+                    let taken = std::pin::pin!(shared.driver_waker.notified()).poll(&mut idle);
+                    assert!(taken.is_ready(), "the move woke this driver");
+                }
+            });
+        });
+        let mut flush = std::pin::pin!(user_producer.flush());
+        assert!(flush.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(user_producer.binding.generation(), 1);
+        assert!(Arc::ptr_eq(&user_producer.binding.current(), &b));
+
+        // Only the new owner's driver pulses on its receipts.
+        b.driver_waker.notify_waiters();
+        assert_eq!(
+            woken.0.load(Ordering::SeqCst),
+            1,
+            "the flush is parked on the new owner"
+        );
+
+        // The new owner accepts the re-attach and acknowledges the replayed send.
+        let mut wire = b.inner.lock().poll_transmit();
+        let mut reattach = None;
+        while let Ok(frame) = decode_one(&mut wire) {
+            if let Some(open) = frame.command.producer {
+                reattach = Some(open.request_id);
+            }
+        }
+        let reattach = reattach.expect("re-attach issued on the new owner");
+        let mut conn = b.inner.lock();
+        rehome_feed(
+            &mut conn,
+            &pb::BaseCommand {
+                r#type: pb::base_command::Type::ProducerSuccess as i32,
+                producer_success: Some(pb::CommandProducerSuccess {
+                    request_id: reattach,
+                    producer_name: "rehome".to_owned(),
+                    last_sequence_id: Some(-1),
+                    producer_ready: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        rehome_feed(
+            &mut conn,
+            &pb::BaseCommand {
+                r#type: pb::base_command::Type::SendReceipt as i32,
+                send_receipt: Some(pb::CommandSendReceipt {
+                    producer_id: producer.0,
+                    sequence_id: 0,
+                    message_id: Some(pb::MessageIdData {
+                        ledger_id: 1,
+                        entry_id: 0,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        drop(conn);
+        b.driver_waker.notify_waiters();
+        assert!(matches!(flush.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+        assert!(matches!(send.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+    }
+
+    /// Issue #935 (ADR-0157, amending ADR-0038): `relocate_handle` is the only production
+    /// function of this engine that binds guards of two connection mutexes. Mirror of the tokio
+    /// engine's same-named test, scanning this engine's `src/`. A source scan of
+    /// every `let` statement that keeps an `inner.lock()` guard, per function, ahead of each
+    /// file's test module, plus every `with_locked` / `with_locked_then_wake` call in a function
+    /// that also keeps such a guard; a new dual-lock site fails here until it is reviewed
+    /// against the ordered-acquisition rule.
+    #[test]
+    fn only_relocate_handle_holds_two_connection_guards() {
+        let mut pending = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let mut holders = Vec::new();
+        while let Some(path) = pending.pop() {
+            if path.is_dir() {
+                for entry in std::fs::read_dir(&path).expect("read source dir") {
+                    pending.push(entry.expect("source dir entry").path());
+                }
+                continue;
+            }
+            if path.extension().is_none_or(|extension| extension != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("read source file");
+            let stem = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .expect("utf-8 file name")
+                .to_owned();
+            holders.extend(
+                dual_guard_functions(&text)
+                    .into_iter()
+                    .map(|function| format!("{stem}::{function}")),
+            );
+        }
+        holders.sort();
+        assert_eq!(holders, vec!["driver::relocate_handle".to_owned()]);
+
+        // The scan itself: a guard held across a binding-routed lock, a guard taken inside a
+        // binding closure and nested binding closures are dual holds; a guard released by
+        // `drop` or by its scope first, sequential binding locks and a chained temporary guard
+        // are not.
+        let synthetic = r"
+            fn guard_then_binding() {
+                let conn = shared.inner.lock();
+                producer.binding.with_locked(|_, _| ());
+            }
+            fn guard_then_wake() {
+                let mut conn = shared.inner.lock();
+                binding.with_locked_then_wake(|_| ());
+            }
+            fn two_guards() {
+                let mut guards = [order[0].inner.lock(), order[1].inner.lock()];
+            }
+            fn guard_inside_binding_closure() {
+                binding.with_locked(|_, conn| {
+                    let other = shared.inner.lock();
+                });
+            }
+            fn nested_bindings() {
+                a.with_locked(|_, _| {
+                    b.with_locked_then_wake(|_| ());
+                });
+            }
+            fn guard_dropped_first() {
+                let conn = shared.inner.lock();
+                drop(conn);
+                binding.with_locked(|_, _| ());
+            }
+            fn guard_scoped_first() {
+                let id = {
+                    let mut conn = shared.inner.lock();
+                    conn.next_id()
+                };
+                binding.with_locked(|_, _| ());
+            }
+            fn guard_live_after_a_branch_drop() {
+                let conn = shared.inner.lock();
+                if done {
+                    drop(conn);
+                    return;
+                }
+                binding.with_locked(|_, _| ());
+            }
+            fn guard_dropped_in_the_branch() {
+                let conn = shared.inner.lock();
+                if let Some(message) = conn.pop() {
+                    drop(conn);
+                    binding.with_locked_then_wake(|_| ());
+                    continue;
+                }
+                conn.park();
+            }
+            fn sequential_bindings() {
+                a.with_locked(|_, conn| {
+                    conn.flow();
+                });
+                b.with_locked_then_wake(|_| ());
+            }
+            fn temporary_guard() {
+                let id = shared.inner.lock().next_id();
+                binding.with_locked(|_, _| ());
+            }
+        ";
+        assert_eq!(
+            dual_guard_functions(synthetic),
+            [
+                "guard_then_binding",
+                "guard_then_wake",
+                "two_guards",
+                "guard_inside_binding_closure",
+                "nested_bindings",
+                "guard_live_after_a_branch_drop",
+            ]
+        );
+    }
+
+    /// Production functions of `text` that may hold two connection mutexes at once: two live
+    /// `let`-bound `<receiver>.inner.lock()` guards of distinct receivers, or a
+    /// `HandleBinding::with_locked` / `with_locked_then_wake` call (which locks whichever
+    /// connection the handle rides, possibly another one) while a guard or another binding
+    /// closure is live. A guard lives until the brace scope it was bound in closes or a
+    /// `drop(<guard>)` at that same depth; a `drop` inside a nested branch releases it for the
+    /// rest of that branch only (conservative). A binding lock lives for its call, or for its
+    /// closure body when the closure opens a brace on the call line.
+    fn dual_guard_functions(text: &str) -> Vec<String> {
+        /// A connection mutex the scanned function holds.
+        struct Held {
+            /// The `let` binding of a guard; empty for a binding closure.
+            name: String,
+            /// The mutex receiver, `<binding>` for a binding closure.
+            receiver: String,
+            /// The brace depth the lock was taken at.
+            depth: usize,
+            /// The depth of the nested branch that dropped the guard, while inside it.
+            released_in: Option<usize>,
+        }
+        const GUARD: &str = ".inner.lock()";
+        const BINDING_LOCKS: [&str; 2] = [".with_locked(", ".with_locked_then_wake("];
+        let lines: Vec<&str> = text.lines().collect();
+        let mut found = Vec::new();
+        let mut current: Option<(String, Vec<Held>, bool)> = None;
+        let mut depth = 0usize;
+        for (index, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed == "#[cfg(test)]"
+                && lines
+                    .get(index + 1)
+                    .is_some_and(|next| next.starts_with("mod "))
+            {
+                break;
+            }
+            if let Some(name) = function_name(trimmed) {
+                if let Some((done, _, true)) = current.take() {
+                    found.push(done);
+                }
+                current = Some((name, Vec::new(), false));
+            }
+            let code = trimmed.split("//").next().unwrap_or(trimmed);
+            let (mut lowest, mut end) = (depth, depth);
+            for c in code.chars() {
+                match c {
+                    '{' => end += 1,
+                    '}' => {
+                        end = end.saturating_sub(1);
+                        lowest = lowest.min(end);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some((_, held, dual)) = current.as_mut() {
+                let dropped = |lock: &Held| {
+                    !lock.name.is_empty() && code.contains(&format!("drop({})", lock.name))
+                };
+                held.retain(|lock| lock.depth != depth || !dropped(lock));
+                for lock in held.iter_mut() {
+                    if lock.released_in.is_none() && dropped(lock) {
+                        lock.released_in = Some(depth);
+                    }
+                }
+                let binding_lock = BINDING_LOCKS.iter().any(|call| code.contains(call));
+                *dual |= binding_lock && held.iter().any(|lock| lock.released_in.is_none());
+                if let Some(bound) = code.strip_prefix("let ") {
+                    let name: String = bound
+                        .trim_start_matches("mut ")
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .collect();
+                    for (at, _) in code.match_indices(GUARD) {
+                        // A guard chained into a call or a method is a temporary, not a held
+                        // guard.
+                        if !matches!(
+                            code[at + GUARD.len()..].chars().next(),
+                            Some(';' | ',' | ']')
+                        ) {
+                            continue;
+                        }
+                        let start = code[..at]
+                            .char_indices()
+                            .rev()
+                            .find(|(_, c)| !(c.is_alphanumeric() || "_.[]".contains(*c)))
+                            .map_or(0, |(position, c)| position + c.len_utf8());
+                        held.push(Held {
+                            name: name.clone(),
+                            receiver: code[start..at].trim_start_matches('[').to_owned(),
+                            depth,
+                            released_in: None,
+                        });
+                    }
+                }
+                let receivers: std::collections::BTreeSet<&str> = held
+                    .iter()
+                    .filter(|lock| lock.released_in.is_none())
+                    .map(|lock| lock.receiver.as_str())
+                    .collect();
+                *dual |= receivers.len() > 1;
+                held.retain(|lock| lock.depth <= lowest);
+                for lock in held.iter_mut() {
+                    if lock.released_in.is_some_and(|branch| branch > lowest) {
+                        lock.released_in = None;
+                    }
+                }
+                if binding_lock && end > depth {
+                    held.push(Held {
+                        name: String::new(),
+                        receiver: "<binding>".to_owned(),
+                        depth: end,
+                        released_in: None,
+                    });
+                }
+            }
+            depth = end;
+        }
+        if let Some((done, _, true)) = current {
+            found.push(done);
+        }
+        found
+    }
+
+    /// The name of the function a trimmed line declares, if any.
+    fn function_name(trimmed: &str) -> Option<String> {
+        let mut rest = trimmed;
+        for qualifier in [
+            "pub(crate) ",
+            "pub(super) ",
+            "pub ",
+            "const ",
+            "async ",
+            "unsafe ",
+        ] {
+            rest = rest.strip_prefix(qualifier).unwrap_or(rest);
+        }
+        let name: String = rest
+            .strip_prefix("fn ")?
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        Some(name)
+    }
+
+    struct Counter(AtomicUsize);
+
+    impl Wake for Counter {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
     }
 }

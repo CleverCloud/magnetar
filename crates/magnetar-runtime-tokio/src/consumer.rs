@@ -2,7 +2,8 @@
 
 //! Consumer handle exposed to user code.
 //!
-//! Wraps an [`Arc<ConnectionShared>`](crate::ConnectionShared) and a
+//! Wraps a binding to the [`ConnectionShared`](crate::ConnectionShared) the consumer currently
+//! rides (it can move when the topic's owner changes, issue #935) and a
 //! [`magnetar_proto::ConsumerHandle`]. Receiving a message means pulling the next
 //! [`magnetar_proto::IncomingMessage`] from the sans-io state machine's per-consumer queue. The
 //! state machine refills permits opportunistically via FLOW commands.
@@ -18,7 +19,8 @@ use magnetar_proto::{
 };
 
 use crate::ConnectionShared;
-use crate::client::wait_subscribe_acked;
+use crate::binding::{HandleBinding, HandleKind};
+use crate::client::{SeekResubscribe, wait_seek_resubscribe_acked};
 use crate::error::ClientError;
 
 /// User-facing consumer handle.
@@ -42,7 +44,11 @@ use crate::error::ClientError;
 /// with no remaining driver stages nothing.
 #[derive(Debug)]
 pub struct Consumer {
-    pub(crate) shared: Arc<ConnectionShared>,
+    /// The connection this consumer currently rides. An established consumer whose topic
+    /// moved to another broker is re-homed by its retry leg, which retargets this binding
+    /// (issue #935, ADR-0157), so per-handle work goes through it rather than through a fixed
+    /// connection.
+    pub(crate) binding: Arc<HandleBinding>,
     pub(crate) handle: ConsumerHandle,
     /// Direct handle to this consumer's per-slot state, cloned from the
     /// Connection's registry at subscribe time.
@@ -80,6 +86,8 @@ pub(crate) struct StagedConsumerSeek {
     receiver_queue_size: usize,
     seek_message_id: Option<String>,
     seek_timestamp: Option<u64>,
+    /// The connection the seek was issued on, which answers it (issue #935).
+    issued_on: Arc<ConnectionShared>,
     /// The connection to cancel the request on when dropped before it is awaited.
     cancel_on_drop: Option<Arc<ConnectionShared>>,
 }
@@ -95,7 +103,7 @@ impl Drop for StagedConsumerSeek {
 impl Clone for Consumer {
     fn clone(&self) -> Self {
         Self {
-            shared: self.shared.clone(),
+            binding: self.binding.clone(),
             handle: self.handle,
             slot: self.slot.clone(),
             decryptor: self.decryptor.clone(),
@@ -112,29 +120,39 @@ impl Clone for Consumer {
 /// reliable waiters reuse and wakes the existing driver.
 #[derive(Debug)]
 pub(crate) struct ConsumerCloseGuard {
-    shared: Arc<ConnectionShared>,
+    binding: Arc<HandleBinding>,
     handle: ConsumerHandle,
     slot: Arc<magnetar_proto::ConsumerSlot>,
 }
 
 impl Drop for ConsumerCloseGuard {
     fn drop(&mut self) {
-        let no_driver = self.shared.is_no_driver();
+        // Issue #935: the last clone is gone, so no retry leg may re-home this consumer.
+        if let Some(routing) = self
+            .binding
+            .current()
+            .routing
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+        {
+            routing.unregister_binding(HandleKind::Consumer, self.handle.0);
+        }
         // ADR-0038: release the per-slot probe before taking the global
         // Connection mutex. The locks are sequential, never nested.
         let already_closed = self.slot.state.lock().closed;
-        {
-            let mut conn = self.shared.inner.lock();
+        let (shared, no_driver) = self.binding.with_locked(|shared, conn| {
+            let no_driver = shared.is_no_driver();
             if !no_driver && !already_closed {
                 let _ = conn.close_consumer_forget(self.handle, std::time::Instant::now());
             }
             conn.release_consumer_close(self.handle);
-        }
+            (shared.clone(), no_driver)
+        });
         if no_driver || already_closed {
             return;
         }
-        self.shared.operation_cancel_notify.notify_waiters();
-        self.shared.driver_waker.notify_one();
+        shared.operation_cancel_notify.notify_waiters();
+        shared.driver_waker.notify_one();
         tracing::debug!(
             topic = %self.slot.identity.topic,
             subscription = %self.slot.identity.subscription,
@@ -164,12 +182,11 @@ struct OwedDeadLetters<'a> {
 
 impl<'a> OwedDeadLetters<'a> {
     fn take(consumer: &'a Consumer) -> Self {
-        let mut conn = consumer.shared.inner.lock();
-        Self {
+        consumer.binding.with_locked(|_, conn| Self {
             consumer,
             session_epoch: conn.session_epoch(),
             owed: conn.drain_dead_letter(consumer.handle).into(),
-        }
+        })
     }
 
     /// The oldest message still owed. It stays owed until [`Self::settle`].
@@ -186,8 +203,9 @@ impl<'a> OwedDeadLetters<'a> {
 impl Drop for OwedDeadLetters<'_> {
     fn drop(&mut self) {
         let owed = std::mem::take(&mut self.owed).into();
-        let mut conn = self.consumer.shared.inner.lock();
-        conn.restore_dead_letter(self.consumer.handle, self.session_epoch, owed);
+        self.consumer.binding.with_locked(|_, conn| {
+            conn.restore_dead_letter(self.consumer.handle, self.session_epoch, owed);
+        });
     }
 }
 
@@ -199,13 +217,14 @@ impl Consumer {
         slot: Arc<magnetar_proto::ConsumerSlot>,
         decryptor: Option<Arc<dyn crate::crypto::MessageDecryptor>>,
     ) -> Self {
+        let binding = HandleBinding::new(shared);
         let close_guard = Arc::new(ConsumerCloseGuard {
-            shared: shared.clone(),
+            binding: binding.clone(),
             handle,
             slot: slot.clone(),
         });
         Self {
-            shared,
+            binding,
             handle,
             slot,
             decryptor,
@@ -245,12 +264,9 @@ impl Consumer {
     /// Takes the global Connection mutex, then the per-slot mutex below it (ADR-0038).
     #[must_use]
     pub fn is_terminal(&self) -> bool {
-        let handle_terminal = self
-            .shared
-            .inner
-            .lock()
-            .consumer_handle_is_terminal(self.handle);
-        handle_terminal || self.shared.is_no_driver()
+        self.binding.with_locked(|shared, conn| {
+            conn.consumer_handle_is_terminal(self.handle) || shared.is_no_driver()
+        })
     }
 
     /// The typed reason the broker terminally failed this consumer (issue #935), or `None`.
@@ -353,17 +369,18 @@ impl Consumer {
         // ADR-0011/ADR-0086: snapshot the host clock at the engine boundary, BEFORE taking the
         // connection mutex (ADR-0038 lock discipline). One timestamp for the whole drain.
         let now = std::time::Instant::now();
-        let mut conn = self.shared.inner.lock();
-        while out.len() < max {
-            match conn.pop_message(self.handle, now) {
-                Some(msg) => out.push(msg),
-                None => break,
+        let shared = self.binding.with_locked(|shared, conn| {
+            while out.len() < max {
+                match conn.pop_message(self.handle, now) {
+                    Some(msg) => out.push(msg),
+                    None => break,
+                }
             }
-        }
-        drop(conn);
+            shared.clone()
+        });
         // `pop_message` may have queued FLOW frames; wake the driver to flush them.
         if !out.is_empty() {
-            self.shared.driver_waker.notify_one();
+            shared.driver_waker.notify_one();
         }
         out
     }
@@ -441,10 +458,12 @@ impl Consumer {
     /// election or discard a cursor that lives only as long as the consumer, so there is no
     /// in-place repair (ADR-0108, ADR-0099). Nothing is mutated in any of those cases.
     pub fn resubscribe(&self) -> Result<(), ClientError> {
-        let request_id = {
-            let mut conn = self.shared.inner.lock();
-            conn.resubscribe_consumer_in_place(self.handle)
-        };
+        let (shared, request_id) = self.binding.with_locked(|shared, conn| {
+            (
+                shared.clone(),
+                conn.resubscribe_consumer_in_place(self.handle),
+            )
+        });
         let Some(request_id) = request_id else {
             return Err(ClientError::Other(
                 "consumer is not eligible for an in-place re-subscribe (closed, \
@@ -453,7 +472,7 @@ impl Consumer {
                     .to_owned(),
             ));
         };
-        self.shared.driver_waker.notify_one();
+        shared.driver_waker.notify_one();
         // Borrowed BEFORE the macro, not formatted inside it: `tracing` evaluates field
         // expressions lazily behind its level check, so an inline `%`-formatted field
         // never runs when no subscriber is installed — which is every coverage run
@@ -515,7 +534,7 @@ impl Consumer {
     /// failure) with no unobserved transition buffered.
     pub fn next_active_change(&self) -> ActiveChangeFut {
         ActiveChangeFut {
-            shared: self.shared.clone(),
+            binding: self.binding.clone(),
             handle: self.handle,
             slab_key: None,
         }
@@ -548,7 +567,7 @@ impl Consumer {
     /// message still queued.
     pub fn receive(&self) -> ReceiveFut {
         ReceiveFut {
-            shared: self.shared.clone(),
+            binding: self.binding.clone(),
             handle: self.handle,
             decryptor: self.decryptor.clone(),
             deferred_batch_errors: self.deferred_batch_errors.clone(),
@@ -561,7 +580,7 @@ impl Consumer {
         &self,
     ) -> Result<Option<(u64, magnetar_proto::DeferredIncomingMessage)>, ClientError> {
         match (DeferredReceiveFut {
-            shared: self.shared.clone(),
+            binding: self.binding.clone(),
             handle: self.handle,
             slab_key: None,
             stop_at_end: true,
@@ -579,37 +598,36 @@ impl Consumer {
         &self,
         message: &mut IncomingMessage,
     ) -> PostProcessOutcome {
-        let (action, limit) = {
-            let conn = self.shared.inner.lock();
+        let (action, limit) = self.binding.with_locked(|_, conn| {
             (
                 conn.consumer_crypto_failure_action(self.handle),
                 conn.consumer_max_uncompressed_message_size(self.handle),
             )
-        };
+        });
         post_process_message(message, self.decryptor.as_ref(), action, limit)
     }
 
     #[cfg(any(feature = "scalable-topics", test))]
     pub(crate) fn close_best_effort(&self) {
-        if !self.shared.is_no_driver() && !self.is_closed() {
-            {
-                let mut conn = self.shared.inner.lock();
+        if !self.binding.current().is_no_driver() && !self.is_closed() {
+            let shared = self.binding.with_locked(|shared, conn| {
                 let _ = conn.close_consumer_forget(self.handle, std::time::Instant::now());
-            }
-            self.shared.operation_cancel_notify.notify_waiters();
-            self.shared.driver_waker.notify_one();
+                shared.clone()
+            });
+            shared.operation_cancel_notify.notify_waiters();
+            shared.driver_waker.notify_one();
         }
     }
 
     #[cfg(any(feature = "scalable-topics", test))]
     pub(crate) fn force_close_best_effort(&self) {
-        if !self.shared.is_no_driver() {
-            {
-                let mut conn = self.shared.inner.lock();
+        if !self.binding.current().is_no_driver() {
+            let shared = self.binding.with_locked(|shared, conn| {
                 let _ = conn.force_close_consumer_forget(self.handle, std::time::Instant::now());
-            }
-            self.shared.operation_cancel_notify.notify_waiters();
-            self.shared.driver_waker.notify_one();
+                shared.clone()
+            });
+            shared.operation_cancel_notify.notify_waiters();
+            shared.driver_waker.notify_one();
         }
     }
 
@@ -697,10 +715,9 @@ impl Consumer {
         // Per-message hot-path record — `trace!` per ADR-0054 §2.1.
         tracing::trace!(handle = ?self.handle, message_id = %message_id, "grouped ack staged");
         let now = std::time::Instant::now();
-        let mut conn = self.shared.inner.lock();
-        conn.ack_grouped_individual(self.handle, message_id, now);
-        drop(conn);
-        self.shared.driver_waker.notify_one();
+        self.binding.with_locked_then_wake(|conn| {
+            conn.ack_grouped_individual(self.handle, message_id, now);
+        });
     }
 
     /// Stage a cumulative ack into the consumer's ack-grouping tracker. See
@@ -713,10 +730,9 @@ impl Consumer {
             "grouped cumulative ack staged"
         );
         let now = std::time::Instant::now();
-        let mut conn = self.shared.inner.lock();
-        conn.ack_grouped_cumulative(self.handle, message_id, now);
-        drop(conn);
-        self.shared.driver_waker.notify_one();
+        self.binding.with_locked_then_wake(|conn| {
+            conn.ack_grouped_cumulative(self.handle, message_id, now);
+        });
     }
 
     /// Cumulative ack with caller-supplied properties. Mirrors Java
@@ -788,10 +804,9 @@ impl Consumer {
 
     #[cfg(feature = "scalable-topics")]
     pub(crate) fn settle_transactional_acks(&self, txn_id: magnetar_proto::TxnId, committed: bool) {
-        self.shared
-            .inner
-            .lock()
-            .settle_transactional_acks(self.handle, txn_id, committed);
+        self.binding.with_locked(|_, conn| {
+            conn.settle_transactional_acks(self.handle, txn_id, committed);
+        });
     }
 
     #[cfg(all(test, feature = "scalable-topics"))]
@@ -819,26 +834,26 @@ impl Consumer {
             ack_type = ?ack_type,
             "ack enqueued"
         );
-        let shared = self.shared.clone();
         // ADR-0011: host clock snapshot at the call site — the tokio engine has
         // no virtual clock to inject (see `negative_ack` above for the same
         // pattern).
         let now = std::time::Instant::now();
-        let request_id = {
-            let mut conn = shared.inner.lock();
+        // The ack is a request: it is answered on the connection it was issued on.
+        let (shared, request_id) = self.binding.with_locked(|shared, conn| {
             let ack = AckRequest {
                 message_ids,
                 ack_type,
                 properties,
                 txn_id,
             };
-            match message_id_data {
+            let request_id = match message_id_data {
                 Some(message_id_data) => {
                     conn.ack_with_message_id_data(self.handle, ack, message_id_data, now)
                 }
                 None => conn.ack(self.handle, ack, now),
-            }
-        };
+            };
+            (shared.clone(), request_id)
+        });
         shared.driver_waker.notify_one();
         // The ack is staged above, before the returned future is first polled, so its
         // `RequestFut` is built here and not inside the block: a future dropped without ever
@@ -863,22 +878,19 @@ impl Consumer {
     pub fn flow(&self, permits: u32) {
         // Flow-permit accounting — `trace!` per ADR-0054 §2.1.
         tracing::trace!(handle = ?self.handle, permits, "flow permits issued");
-        let mut conn = self.shared.inner.lock();
-        conn.flow(self.handle, permits);
-        drop(conn);
-        self.shared.driver_waker.notify_one();
+        self.binding
+            .with_locked_then_wake(|conn| conn.flow(self.handle, permits));
     }
 
     #[cfg(feature = "scalable-topics")]
     pub(crate) fn flow_for_aggregate_with_debt(&self, fresh: u32, debt: Option<(u64, u32)>) {
-        let mut conn = self.shared.inner.lock();
-        let session_epoch = conn.session_epoch();
-        let debt = debt
-            .filter(|(debt_epoch, _)| *debt_epoch == session_epoch)
-            .map_or(0, |(_, permits)| permits);
-        conn.flow_for_aggregate(self.handle, fresh, debt);
-        drop(conn);
-        self.shared.driver_waker.notify_one();
+        self.binding.with_locked_then_wake(|conn| {
+            let session_epoch = conn.session_epoch();
+            let debt = debt
+                .filter(|(debt_epoch, _)| *debt_epoch == session_epoch)
+                .map_or(0, |(_, permits)| permits);
+            conn.flow_for_aggregate(self.handle, fresh, debt);
+        });
     }
 
     /// Negatively acknowledge a single message. The broker will redeliver it (subject to
@@ -889,14 +901,13 @@ impl Consumer {
 
     #[cfg(feature = "scalable-topics")]
     pub(crate) fn negative_ack_message_id_data(&self, message_id: pb::MessageIdData) {
-        let mut conn = self.shared.inner.lock();
-        conn.negative_ack_with_message_id_data(
-            self.handle,
-            vec![message_id],
-            std::time::Instant::now(),
-        );
-        drop(conn);
-        self.shared.driver_waker.notify_one();
+        self.binding.with_locked_then_wake(|conn| {
+            conn.negative_ack_with_message_id_data(
+                self.handle,
+                vec![message_id],
+                std::time::Instant::now(),
+            );
+        });
     }
 
     /// Negatively acknowledge a batch of messages.
@@ -909,10 +920,8 @@ impl Consumer {
             "negative ack enqueued"
         );
         let now = std::time::Instant::now();
-        let mut conn = self.shared.inner.lock();
-        conn.negative_ack(self.handle, message_ids, now);
-        drop(conn);
-        self.shared.driver_waker.notify_one();
+        self.binding
+            .with_locked_then_wake(|conn| conn.negative_ack(self.handle, message_ids, now));
     }
 
     /// Negatively acknowledge a single message with an explicit per-message redelivery
@@ -928,10 +937,9 @@ impl Consumer {
             "negative ack with delay enqueued"
         );
         let now = std::time::Instant::now();
-        let mut conn = self.shared.inner.lock();
-        conn.negative_ack_with_delay(self.handle, message_id, delay, now);
-        drop(conn);
-        self.shared.driver_waker.notify_one();
+        self.binding.with_locked_then_wake(|conn| {
+            conn.negative_ack_with_delay(self.handle, message_id, delay, now);
+        });
     }
 
     /// Ask the broker to redeliver *every* unacked message on this consumer. Useful when a
@@ -944,16 +952,12 @@ impl Consumer {
     /// `org.apache.pulsar.client.api.Consumer#getLastMessageId`. Useful for "more messages
     /// available?" checks against the consumer's most-recently-received id.
     pub async fn last_message_id(&self) -> Result<MessageId, ClientError> {
-        let request_id = {
-            let mut conn = self.shared.inner.lock();
-            conn.get_last_message_id(self.handle)
-        };
-        self.shared.driver_waker.notify_one();
-        let outcome = RequestFut {
-            shared: self.shared.clone(),
-            request_id,
-        }
-        .await;
+        // A request: it is answered on the connection it was issued on.
+        let (shared, request_id) = self
+            .binding
+            .with_locked(|shared, conn| (shared.clone(), conn.get_last_message_id(self.handle)));
+        shared.driver_waker.notify_one();
+        let outcome = RequestFut { shared, request_id }.await;
         match outcome {
             OpOutcome::LastMessageId {
                 last_message_id, ..
@@ -995,11 +999,8 @@ impl Consumer {
         version: Option<bytes::Bytes>,
     ) -> Result<pb::Schema, ClientError> {
         let topic = self
-            .shared
-            .inner
-            .lock()
-            .consumer_topic(self.handle)
-            .map(str::to_owned)
+            .binding
+            .with_locked(|_, conn| conn.consumer_topic(self.handle).map(str::to_owned))
             .ok_or_else(|| {
                 ClientError::Other(format!(
                     "get_schema: consumer handle {:?} is no longer registered",
@@ -1008,16 +1009,13 @@ impl Consumer {
             })?;
         // Per-operation internals — `debug!` per ADR-0054 §2.1.
         tracing::debug!(topic = %topic, "schema lookup");
+        let shared = self.binding.current();
         let request_id = {
-            let mut conn = self.shared.inner.lock();
+            let mut conn = shared.inner.lock();
             conn.get_schema(&topic, version)
         };
-        self.shared.driver_waker.notify_one();
-        let outcome = RequestFut {
-            shared: self.shared.clone(),
-            request_id,
-        }
-        .await;
+        shared.driver_waker.notify_one();
+        let outcome = RequestFut { shared, request_id }.await;
         match outcome {
             OpOutcome::GetSchemaResponse { result, .. } => match result {
                 Ok((schema, _version)) => Ok(schema),
@@ -1044,7 +1042,7 @@ impl Consumer {
         message_id: pb::MessageIdData,
     ) -> StagedConsumerSeek {
         let mut staged = self.stage_seek(SeekTarget::MessageIdData(message_id));
-        staged.cancel_on_drop = Some(self.shared.clone());
+        staged.cancel_on_drop = Some(staged.issued_on.clone());
         staged
     }
 
@@ -1084,16 +1082,16 @@ impl Consumer {
         // The seek's `operation_timeout` deadline (ADR-0153) is measured from this instant, not
         // from the connection's last frame, which can be a whole keepalive interval old.
         let now = std::time::Instant::now();
-        let request_id = {
-            let mut conn = self.shared.inner.lock();
-            conn.seek_at(self.handle, target, now)
-        };
-        self.shared.driver_waker.notify_one();
+        let (issued_on, request_id) = self
+            .binding
+            .with_locked(|shared, conn| (shared.clone(), conn.seek_at(self.handle, target, now)));
+        issued_on.driver_waker.notify_one();
         StagedConsumerSeek {
             request_id,
             receiver_queue_size,
             seek_message_id,
             seek_timestamp,
+            issued_on,
             cancel_on_drop: None,
         }
     }
@@ -1111,13 +1109,13 @@ impl Consumer {
         // The re-attach below belongs to this future; if the caller drops it first (a
         // `timeout`, a `select!`, an aborted task) the connection takes it over.
         let mut abandon = SeekAbandonGuard {
-            shared: self.shared.clone(),
+            shared: staged.issued_on.clone(),
             handle: self.handle,
             request_id,
             armed: true,
         };
         let outcome = RequestFut {
-            shared: self.shared.clone(),
+            shared: staged.issued_on.clone(),
             request_id,
         }
         .await;
@@ -1133,12 +1131,17 @@ impl Consumer {
                 // broker's internal consumer-id map no longer has us, and any
                 // subsequent `CommandFlow` silently no-ops; `receive()` then hangs
                 // forever.
-                let resub_request_id = {
-                    let mut conn = self.shared.inner.lock();
-                    conn.resubscribe_consumer_after_seek(self.handle)
-                };
-                crate::driver::notify_retry_generation_replaced(&self.shared);
+                let (shared, generation, resub_request_id) =
+                    self.binding.with_locked_at(|shared, generation, conn| {
+                        (
+                            shared.clone(),
+                            generation,
+                            conn.resubscribe_consumer_after_seek(self.handle),
+                        )
+                    });
+                crate::driver::notify_retry_generation_replaced(&shared);
                 let resubscribed = resub_request_id.is_some();
+                let mut rehomed = false;
                 if let Some(waiter_id) = resub_request_id {
                     // Must wait for the broker to ACK the re-subscribe before
                     // sending Flow + Redeliver. Pulsar's `ServerCnx.handleFlow`
@@ -1150,16 +1153,32 @@ impl Consumer {
                     // (subscribe + flow + redeliver in one shot) tripped this
                     // race and was the real root cause of #67's "broker
                     // confirms backlog but no message dispatches".
-                    wait_subscribe_acked(&self.shared, self.handle, false, Some(waiter_id)).await?;
+                    //
+                    // A bundle move can re-home the consumer before that ACK (issue #935): the
+                    // move hands the re-subscribe to the new owner's flow-owned path, which
+                    // grants the permits on its own `Success`, and the fresh subscription
+                    // there redelivers everything unacknowledged. Granting here as well would
+                    // race that subscribe and double the window.
+                    match wait_seek_resubscribe_acked(
+                        &shared,
+                        &self.binding,
+                        generation,
+                        self.handle,
+                        waiter_id,
+                    )
+                    .await?
                     {
-                        let now = std::time::Instant::now();
-                        let mut conn = self.shared.inner.lock();
-                        if receiver_queue_size != 0 {
-                            let _ = conn.initial_flow(self.handle, now);
+                        SeekResubscribe::Acked => {
+                            let now = std::time::Instant::now();
+                            self.binding.with_locked_then_wake(|conn| {
+                                if receiver_queue_size != 0 {
+                                    let _ = conn.initial_flow(self.handle, now);
+                                }
+                                conn.redeliver_unacked_all(self.handle);
+                            });
                         }
-                        conn.redeliver_unacked_all(self.handle);
+                        SeekResubscribe::Rehomed => rehomed = true,
                     }
-                    self.shared.driver_waker.notify_one();
                 }
                 // Lifecycle record (ADR-0054) — carries the implicit
                 // resubscribe context: the broker quiesces the subscription
@@ -1175,7 +1194,8 @@ impl Consumer {
                     timestamp = seek_timestamp,
                     resubscribe = resubscribed,
                     initial_flow_permits,
-                    redeliver_unacked_all = resubscribed,
+                    redeliver_unacked_all = resubscribed && !rehomed,
+                    rehomed,
                     "consumer seek completed"
                 );
                 Ok(())
@@ -1199,19 +1219,18 @@ impl Consumer {
     /// `force=true` (PIP-313) drops the subscription even if other consumers
     /// are still attached to the same subscription name.
     pub async fn unsubscribe(&self, force: bool) -> Result<(), ClientError> {
-        let admission = {
-            let mut conn = self.shared.inner.lock();
-            conn.unsubscribe(self.handle, force)
-                .map_err(map_terminal_admission_error)?
-        };
-        self.shared.operation_cancel_notify.notify_waiters();
-        self.shared.driver_waker.notify_one();
+        let (shared, admission) = self
+            .binding
+            .with_locked(|shared, conn| (shared.clone(), conn.unsubscribe(self.handle, force)));
+        let admission = admission.map_err(map_terminal_admission_error)?;
+        shared.operation_cancel_notify.notify_waiters();
+        shared.driver_waker.notify_one();
         let outcome = ConsumerUnsubscribeFut {
             operation: admission.operation,
             slab_key: None,
         }
         .await;
-        self.shared.operation_cancel_notify.notify_waiters();
+        shared.operation_cancel_notify.notify_waiters();
         match outcome {
             ConsumerCloseCompletion::Success => {
                 // The proto layer owns lifecycle finalization so cancellation
@@ -1244,13 +1263,15 @@ impl Consumer {
     /// Dropping the final clone is a separate best-effort safety net: it
     /// stages the close without waiting and cannot report broker errors.
     pub async fn close(self) -> Result<(), ClientError> {
-        {
-            let mut conn = self.shared.inner.lock();
-            conn.close_consumer(self.handle, std::time::Instant::now())
-                .map_err(map_terminal_admission_error)?;
-        }
-        self.shared.operation_cancel_notify.notify_waiters();
-        self.shared.driver_waker.notify_one();
+        let (shared, admission) = self.binding.with_locked(|shared, conn| {
+            (
+                shared.clone(),
+                conn.close_consumer(self.handle, std::time::Instant::now()),
+            )
+        });
+        admission.map_err(map_terminal_admission_error)?;
+        shared.operation_cancel_notify.notify_waiters();
+        shared.driver_waker.notify_one();
         let completion = ConsumerCloseFut {
             slot: self.slot.clone(),
             slab_key: None,
@@ -1279,14 +1300,18 @@ impl Consumer {
     /// Mirrors `org.apache.pulsar.client.api.Consumer#isConnected`. Returns `true` while the
     /// underlying broker connection is up.
     pub fn is_connected(&self) -> bool {
-        self.shared.inner.lock().is_connected()
+        self.binding.current().inner.lock().is_connected()
     }
 
     /// Mirrors `org.apache.pulsar.client.api.Consumer#getLastDisconnectedTimestamp`: wall-clock
     /// time at which the underlying connection most recently went down. `None` while the
     /// connection has never been disconnected.
     pub fn last_disconnected_timestamp(&self) -> Option<std::time::SystemTime> {
-        self.shared.inner.lock().last_disconnected_timestamp()
+        self.binding
+            .current()
+            .inner
+            .lock()
+            .last_disconnected_timestamp()
     }
 
     /// Snapshot of this consumer's cumulative counters. Mirrors Java
@@ -1341,9 +1366,9 @@ impl Consumer {
     /// Takes the connection mutex, then the slot's (global → per-slot, ADR-0038), because it
     /// stages a `CommandFlow` in the connection's outbound buffer.
     pub fn resume(&self) {
-        self.shared.inner.lock().set_paused(self.handle, false);
         // Nudge the driver — it has a flow to write now that we're un-paused.
-        self.shared.driver_waker.notify_one();
+        self.binding
+            .with_locked_then_wake(|conn| conn.set_paused(self.handle, false));
     }
 
     /// Returns `true` if the consumer is currently paused.
@@ -1396,8 +1421,8 @@ impl Consumer {
     /// republishing them to the configured DLQ topic. Returns an empty `Vec` when DLQ
     /// routing is disabled or no messages have been flagged.
     pub fn drain_dead_letter(&self) -> Vec<IncomingMessage> {
-        let mut conn = self.shared.inner.lock();
-        conn.drain_dead_letter(self.handle)
+        self.binding
+            .with_locked(|_, conn| conn.drain_dead_letter(self.handle))
     }
 
     /// Drain the per-consumer dead-letter queue and republish every entry via `dlq_producer`,
@@ -1461,12 +1486,8 @@ impl Consumer {
             // Stamp REAL_TOPIC + ORIGINAL_MESSAGE_ID through the override helper so the
             // correlation stamps always win over (and never duplicate) a caller-supplied value.
             let real_topic = self
-                .shared
-                .inner
-                .lock()
-                .consumer_topic(self.handle)
-                .unwrap_or("")
-                .to_owned();
+                .binding
+                .with_locked(|_, conn| conn.consumer_topic(self.handle).unwrap_or("").to_owned());
             // Per-message DLQ detail — `debug!` per ADR-0054 §2.1; payload
             // bytes are never logged.
             tracing::debug!(
@@ -1574,12 +1595,8 @@ impl Consumer {
             .unwrap_or(0)
             + 1;
         let real_topic = self
-            .shared
-            .inner
-            .lock()
-            .consumer_topic(self.handle)
-            .unwrap_or("")
-            .to_owned();
+            .binding
+            .with_locked(|_, conn| conn.consumer_topic(self.handle).unwrap_or("").to_owned());
         // Stamp RECONSUMETIMES + REAL_TOPIC + ORIGINAL_MESSAGE_ID through the override helper
         // so they always win over (and never duplicate) a caller-supplied value, and consumers
         // of the retry topic can correlate back to the source.
@@ -1628,11 +1645,10 @@ impl Consumer {
     /// it has its waker in the slab and is woken here, a poll that runs after it sees the
     /// failure. Wakers run after the locks are released.
     fn park_batch_failure(&self, error: ClientError) {
-        let wakers: Vec<std::task::Waker> = {
-            let _conn = self.shared.inner.lock();
+        let wakers: Vec<std::task::Waker> = self.binding.with_locked(|_, _conn| {
             self.deferred_batch_errors.lock().push_back(error);
             self.slot.state.lock().receive_wakers.drain().collect()
-        };
+        });
         for waker in wakers {
             waker.wake();
         }
@@ -1692,10 +1708,8 @@ impl Consumer {
             // Peek at the next message's payload size; if popping it would exceed the
             // byte cap, leave it for the next batch.
             let next_size = self
-                .shared
-                .inner
-                .lock()
-                .peek_message_payload_size(self.handle);
+                .binding
+                .with_locked(|_, conn| conn.peek_message_payload_size(self.handle));
             let Some(next_size) = next_size else { break };
             if acc_bytes.saturating_add(next_size) > max_bytes {
                 break;
@@ -1703,12 +1717,11 @@ impl Consumer {
             // ADR-0011/ADR-0086: host-clock snapshot at the engine boundary, taken before the
             // connection mutex (ADR-0038).
             let now = std::time::Instant::now();
-            let (msg, action, limit) = {
-                let mut conn = self.shared.inner.lock();
+            let (msg, action, limit) = self.binding.with_locked(|_, conn| {
                 let action = conn.consumer_crypto_failure_action(self.handle);
                 let limit = conn.consumer_max_uncompressed_message_size(self.handle);
                 (conn.pop_message(self.handle, now), action, limit)
-            };
+            });
             let Some(mut msg) = msg else { break };
             // PIP-4: honor the per-consumer crypto failure action for any encrypted message
             // popped here (the first message went through `receive()` which already does
@@ -1720,19 +1733,18 @@ impl Consumer {
                 }
                 PostProcessOutcome::Discard => {
                     // Ack and continue — the caller should never see this message.
-                    let mut conn = self.shared.inner.lock();
-                    conn.ack_forget(
-                        self.handle,
-                        magnetar_proto::AckRequest {
-                            message_ids: vec![msg.message_id],
-                            ack_type: magnetar_proto::pb::command_ack::AckType::Individual,
-                            properties: Vec::new(),
-                            txn_id: None,
-                        },
-                        std::time::Instant::now(),
-                    );
-                    drop(conn);
-                    self.shared.driver_waker.notify_one();
+                    self.binding.with_locked_then_wake(|conn| {
+                        conn.ack_forget(
+                            self.handle,
+                            magnetar_proto::AckRequest {
+                                message_ids: vec![msg.message_id],
+                                ack_type: magnetar_proto::pb::command_ack::AckType::Individual,
+                                properties: Vec::new(),
+                                txn_id: None,
+                            },
+                            std::time::Instant::now(),
+                        );
+                    });
                 }
                 PostProcessOutcome::Fail(err) => {
                     // `out` already holds the first message, so returning `Err` here would drop
@@ -1887,7 +1899,7 @@ fn post_process_message(
 /// receives don't leak entries until the next arrival.
 #[derive(Debug)]
 pub struct ReceiveFut {
-    shared: Arc<ConnectionShared>,
+    binding: Arc<HandleBinding>,
     handle: ConsumerHandle,
     decryptor: Option<Arc<dyn crate::crypto::MessageDecryptor>>,
     /// The owning [`Consumer`]'s deferred batch-member failures, drained before any message.
@@ -1902,8 +1914,8 @@ impl Drop for ReceiveFut {
         if let Some(key) = self.slab_key.take() {
             // Cancel the slab registration so a future arrival doesn't wake a
             // dropped task. Idempotent on the proto side.
-            let mut conn = self.shared.inner.lock();
-            conn.cancel_consumer_receive_waker(self.handle, key);
+            self.binding
+                .with_locked(|_, conn| conn.cancel_consumer_receive_waker(self.handle, key));
         }
     }
 }
@@ -1917,12 +1929,17 @@ impl Future for ReceiveFut {
         // would need to re-poll just to skip a single dropped message.
         let this = self.get_mut();
         let handle = this.handle;
-        let shared = this.shared.clone();
         loop {
             // ADR-0011/ADR-0086: host-clock snapshot at the engine boundary, taken before the
             // connection mutex (ADR-0038).
             let now = std::time::Instant::now();
+            // Lock the connection the consumer rides now; a re-home that slipped in before the
+            // lock retries on the new one (issue #935).
+            let (shared, generation) = this.binding.snapshot();
             let mut conn = shared.inner.lock();
+            if this.binding.moved_since(generation) {
+                continue;
+            }
             // A batch member that failed after good messages were already in its batch parked
             // its error (`Consumer::park_batch_failure`); it was popped before anything still
             // queued, so its error is delivered before the next message. Read in the same
@@ -2031,7 +2048,9 @@ impl Future for ReceiveFut {
             // decrypt — so even the "no decryptor configured" path can honor
             // `Discard` / `Consume` instead of unconditionally failing.
             if !msg.metadata.encryption_keys.is_empty() {
-                let action = shared.inner.lock().consumer_crypto_failure_action(handle);
+                let action = this
+                    .binding
+                    .with_locked(|_, conn| conn.consumer_crypto_failure_action(handle));
                 let decrypt_result: Result<bytes::Bytes, ClientError> =
                     match this.decryptor.as_ref() {
                         Some(decryptor) => decryptor
@@ -2057,19 +2076,19 @@ impl Future for ReceiveFut {
                             // Java's `ConsumerImpl#decryptPayloadIfNeeded` which calls
                             // `discardMessage(...)` (an explicit ack) when the policy is
                             // `DISCARD`.
-                            let mut conn = shared.inner.lock();
-                            conn.ack_forget(
-                                handle,
-                                magnetar_proto::AckRequest {
-                                    message_ids: vec![msg.message_id],
-                                    ack_type: magnetar_proto::pb::command_ack::AckType::Individual,
-                                    properties: Vec::new(),
-                                    txn_id: None,
-                                },
-                                std::time::Instant::now(),
-                            );
-                            drop(conn);
-                            shared.driver_waker.notify_one();
+                            this.binding.with_locked_then_wake(|conn| {
+                                conn.ack_forget(
+                                    handle,
+                                    magnetar_proto::AckRequest {
+                                        message_ids: vec![msg.message_id],
+                                        ack_type:
+                                            magnetar_proto::pb::command_ack::AckType::Individual,
+                                        properties: Vec::new(),
+                                        txn_id: None,
+                                    },
+                                    std::time::Instant::now(),
+                                );
+                            });
                             continue;
                         }
                         magnetar_proto::CryptoFailureAction::Consume => {
@@ -2121,7 +2140,7 @@ impl Future for ReceiveFut {
 #[cfg(feature = "scalable-topics")]
 #[derive(Debug)]
 struct DeferredReceiveFut {
-    shared: Arc<ConnectionShared>,
+    binding: Arc<HandleBinding>,
     handle: ConsumerHandle,
     slab_key: Option<usize>,
     stop_at_end: bool,
@@ -2131,10 +2150,8 @@ struct DeferredReceiveFut {
 impl Drop for DeferredReceiveFut {
     fn drop(&mut self) {
         if let Some(key) = self.slab_key.take() {
-            self.shared
-                .inner
-                .lock()
-                .cancel_consumer_receive_waker(self.handle, key);
+            self.binding
+                .with_locked(|_, conn| conn.cancel_consumer_receive_waker(self.handle, key));
         }
     }
 }
@@ -2146,17 +2163,32 @@ impl Future for DeferredReceiveFut {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let now = std::time::Instant::now();
-        let mut conn = this.shared.inner.lock();
+        this.binding
+            .clone()
+            .with_locked(|shared, conn| this.poll_locked(shared, conn, now, cx))
+    }
+}
+
+#[cfg(feature = "scalable-topics")]
+impl DeferredReceiveFut {
+    /// [`Future::poll`] under the mutex of the connection the consumer rides (issue #935).
+    fn poll_locked(
+        &mut self,
+        shared: &ConnectionShared,
+        conn: &mut magnetar_proto::Connection,
+        now: std::time::Instant,
+        cx: &mut Context<'_>,
+    ) -> Poll<<Self as Future>::Output> {
+        let this = self;
         if let Some(message) = conn.pop_deferred_message(this.handle, now) {
             let session_epoch = conn.session_epoch();
             if let Some(key) = this.slab_key.take() {
                 conn.cancel_consumer_receive_waker(this.handle, key);
             }
-            drop(conn);
-            this.shared.driver_waker.notify_one();
+            shared.driver_waker.notify_one();
             return Poll::Ready(Ok((session_epoch, message)));
         }
-        if conn.consumer_handle_is_terminal(this.handle) || this.shared.is_no_driver() {
+        if conn.consumer_handle_is_terminal(this.handle) || shared.is_no_driver() {
             if let Some(key) = this.slab_key.take() {
                 conn.cancel_consumer_receive_waker(this.handle, key);
             }
@@ -2190,7 +2222,7 @@ impl Future for DeferredReceiveFut {
 /// transition has no payload to post-process).
 #[derive(Debug)]
 pub struct ActiveChangeFut {
-    shared: Arc<ConnectionShared>,
+    binding: Arc<HandleBinding>,
     handle: ConsumerHandle,
     /// Slab key of the currently-installed waker, if any.
     slab_key: Option<usize>,
@@ -2199,8 +2231,9 @@ pub struct ActiveChangeFut {
 impl Drop for ActiveChangeFut {
     fn drop(&mut self) {
         if let Some(key) = self.slab_key.take() {
-            let mut conn = self.shared.inner.lock();
-            conn.cancel_consumer_active_change_waker(self.handle, key);
+            self.binding.with_locked(|_, conn| {
+                conn.cancel_consumer_active_change_waker(self.handle, key);
+            });
         }
     }
 }
@@ -2210,9 +2243,22 @@ impl Future for ActiveChangeFut {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
+        this.binding
+            .clone()
+            .with_locked(|shared, conn| this.poll_locked(shared, conn, cx))
+    }
+}
+
+impl ActiveChangeFut {
+    /// [`Future::poll`] under the mutex of the connection the consumer rides (issue #935).
+    fn poll_locked(
+        &mut self,
+        shared: &ConnectionShared,
+        conn: &mut magnetar_proto::Connection,
+        cx: &mut Context<'_>,
+    ) -> Poll<<Self as Future>::Output> {
+        let this = self;
         let handle = this.handle;
-        let shared = this.shared.clone();
-        let mut conn = shared.inner.lock();
         if let Some(active) = conn.pop_consumer_active_change(handle) {
             if let Some(key) = this.slab_key.take() {
                 conn.cancel_consumer_active_change_waker(handle, key);
@@ -2228,14 +2274,13 @@ impl Future for ActiveChangeFut {
             if let Some(old_key) = this.slab_key.take() {
                 conn.cancel_consumer_active_change_waker(handle, old_key);
             }
-            return Poll::Ready(Err(terminal_receive_error(&conn, handle)));
+            return Poll::Ready(Err(terminal_receive_error(conn, handle)));
         }
         // Refresh the slab registration so the current task is the one woken.
         if let Some(old_key) = this.slab_key.take() {
             conn.cancel_consumer_active_change_waker(handle, old_key);
         }
         let key = conn.register_consumer_active_change_waker(handle, cx.waker().clone());
-        drop(conn);
         // The connection lock is held from the pop check through the
         // registration above, so no transition, close, or removal can
         // interleave within this poll: the terminal check proves the handle
@@ -6267,7 +6312,8 @@ mod tests {
         const DEAD_LETTERS: usize = 3;
         let (consumer, producer) = open_dead_letter_fixture(DEAD_LETTERS as u64);
         {
-            let mut conn = consumer.shared.inner.lock();
+            let shared = consumer.binding.current();
+            let mut conn = shared.inner.lock();
             let _ = conn.close_producer_forget(producer.handle());
         }
 
@@ -6325,7 +6371,8 @@ mod tests {
         const DEAD_LETTERS: usize = 3;
         let (consumer, producer) = open_dead_letter_fixture(DEAD_LETTERS as u64);
         {
-            let mut conn = consumer.shared.inner.lock();
+            let shared = consumer.binding.current();
+            let mut conn = shared.inner.lock();
             let _ = conn.close_producer_forget(producer.handle());
         }
 
@@ -6368,7 +6415,8 @@ mod tests {
         .await;
 
         {
-            let mut conn = consumer.shared.inner.lock();
+            let shared = consumer.binding.current();
+            let mut conn = shared.inner.lock();
             conn.reset();
             for entry in 0..DEAD_LETTERS as u64 {
                 conn.handle_bytes(
@@ -6662,7 +6710,8 @@ mod tests {
         let mut frame = BytesMut::new();
         encode_payload(&mut frame, &cmd, metadata, body).expect("encode compressed message");
         consumer
-            .shared
+            .binding
+            .current()
             .inner
             .lock()
             .handle_bytes(Instant::now(), &frame)
@@ -6981,5 +7030,99 @@ mod tests {
             "the CommandGetLastMessageIdResponse for a cancelled request left an outcome \
              nobody can take"
         );
+    }
+
+    /// Issue #935 (ADR-0157): a receive whose snapshot raced a re-home locks the old
+    /// connection, sees the binding moved and polls the consumer's new connection instead —
+    /// here one that does not know it, so the poll resolves rather than parking on the old one.
+    #[test]
+    fn receive_follows_a_rehome_that_lands_before_the_lock() {
+        let old = handshake_complete_shared();
+        let new = handshake_complete_shared();
+        let handle = old.inner.lock().subscribe(SubscribeRequest::default());
+        let slot = consumer_slot_for(&old, handle);
+        let consumer = Consumer::assemble(old.clone(), handle, slot, None);
+        let mover = consumer.binding.clone();
+        let destination = new.clone();
+        consumer
+            .binding
+            .after_snapshot
+            .arm(move || mover.retarget(destination));
+        let mut receive = std::pin::pin!(consumer.receive());
+        let poll = receive
+            .as_mut()
+            .poll(&mut Context::from_waker(std::task::Waker::noop()));
+        assert!(matches!(poll, Poll::Ready(Err(ClientError::Closed))));
+        assert!(Arc::ptr_eq(&consumer.binding.current(), &new));
+        assert!(old.inner.lock().consumer(handle).is_some());
+    }
+
+    /// Issue #935 (ADR-0157): the per-handle calls that stage frames run on the connection
+    /// the consumer's binding names, and wake that connection's driver.
+    #[tokio::test(flavor = "current_thread")]
+    async fn per_handle_calls_run_on_the_bound_connection() {
+        let shared = handshake_complete_shared();
+        let handle = shared.inner.lock().subscribe(SubscribeRequest::default());
+        let _ = shared.inner.lock().poll_transmit();
+        let slot = consumer_slot_for(&shared, handle);
+        let consumer = Consumer::assemble(shared.clone(), handle, slot, None);
+        assert!(consumer.is_connected());
+        assert!(consumer.last_disconnected_timestamp().is_none());
+        let message_id = magnetar_proto::MessageId::from_pb(&pb::MessageIdData {
+            ledger_id: 7,
+            entry_id: 1,
+            ..Default::default()
+        });
+        consumer.flow(3);
+        consumer.negative_ack_with_delay(message_id, std::time::Duration::from_mins(1));
+        consumer.redeliver_unacked();
+        #[cfg(feature = "scalable-topics")]
+        consumer.negative_ack_message_id_data(pb::MessageIdData {
+            ledger_id: 7,
+            entry_id: 2,
+            ..Default::default()
+        });
+        let mut wire = shared.inner.lock().poll_transmit();
+        let mut kinds = Vec::new();
+        while let Ok(frame) = decode_one(&mut wire) {
+            kinds.push(frame.command.r#type);
+        }
+        assert!(kinds.contains(&(pb::base_command::Type::Flow as i32)));
+        assert!(kinds.contains(&(pb::base_command::Type::RedeliverUnacknowledgedMessages as i32)));
+    }
+
+    /// Issue #935 (ADR-0157): the scalable aggregate's deferred receive parks on, pops from and
+    /// cancels on the connection the consumer's binding names.
+    #[cfg(feature = "scalable-topics")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_receive_runs_on_the_bound_connection() {
+        let shared = handshake_complete_shared();
+        let handle = shared.inner.lock().subscribe(SubscribeRequest {
+            defer_payload_processing: true,
+            ..Default::default()
+        });
+        let slot = consumer_slot_for(&shared, handle);
+        let consumer = Consumer::assemble(shared.clone(), handle, slot, None);
+        {
+            let mut parked = std::pin::pin!(consumer.receive_deferred_until_end());
+            assert!(
+                parked
+                    .as_mut()
+                    .poll(&mut Context::from_waker(std::task::Waker::noop()))
+                    .is_pending()
+            );
+        }
+        let frame = command_message_bytes(handle.0, 3, b"deferred");
+        shared
+            .inner
+            .lock()
+            .handle_bytes(Instant::now(), &frame)
+            .expect("handle CommandMessage");
+        let (_, message) = consumer
+            .receive_deferred_until_end()
+            .await
+            .expect("deferred receive")
+            .expect("a message before the end of the topic");
+        drop(message);
     }
 }

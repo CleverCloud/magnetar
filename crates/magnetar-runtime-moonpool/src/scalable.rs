@@ -4510,6 +4510,7 @@ mod tests {
             service_url_provider: None,
             dns_resolver: None,
             schemeless_default_port: 6650,
+            routing: Arc::default(),
         });
         SegmentSubscriber::new(
             bootstrap,
@@ -10649,6 +10650,7 @@ mod tests {
             service_url_provider: None,
             dns_resolver: None,
             schemeless_default_port: 6651,
+            routing: Arc::default(),
         });
         let tls_subscriber = SegmentSubscriber::new(
             bootstrap.clone(),

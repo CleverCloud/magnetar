@@ -67,6 +67,7 @@
 
 pub mod auth_file;
 pub mod auto_cluster_failover;
+mod binding;
 mod client;
 /// Pulsar payload compression / decompression — a re-export of [`magnetar_proto::compress`].
 ///
@@ -264,6 +265,17 @@ pub struct ConnectionShared {
     /// id space so diagnostic callers using small explicit ids do not collide.
     #[cfg(feature = "scalable-topics")]
     next_scalable_consumer_id: AtomicU64,
+    /// The client routing this connection belongs to, stamped once when the client builds it
+    /// (issue #935, ADR-0157). The retry leg of an established producer or consumer resolves
+    /// the topic's owner through it and re-homes the handle when the owner is another broker.
+    /// Unset on a [`Client::from_socket`] client and on a hand-built connection: their legs
+    /// re-attach in place.
+    pub(crate) routing: std::sync::OnceLock<std::sync::Weak<crate::client::Routing>>,
+    /// The broker this connection reaches, as [`magnetar_proto::lookup::target_identity`]
+    /// names it, stamped once at creation alongside [`Self::routing`] (issue #935, ADR-0157).
+    /// A `connections_per_broker` sibling carries the identity of its broker, so siblings never
+    /// look like an ownership move.
+    pub(crate) broker_identity: std::sync::OnceLock<magnetar_proto::lookup::BrokerIdentity>,
 }
 
 /// PIP-145 topic-list-watcher delta surfaced from the driver to the user-facing
@@ -506,6 +518,8 @@ impl ConnectionShared {
             next_controller_incarnation: AtomicU64::new(1),
             #[cfg(feature = "scalable-topics")]
             next_scalable_consumer_id: AtomicU64::new(1 << 63),
+            routing: std::sync::OnceLock::new(),
+            broker_identity: std::sync::OnceLock::new(),
         })
     }
 
