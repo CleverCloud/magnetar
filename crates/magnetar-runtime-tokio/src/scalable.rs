@@ -4464,6 +4464,7 @@ mod tests {
             auth_provider: None,
             service_url_provider: None,
             dns_resolver: None,
+            routing: std::sync::OnceLock::new(),
         });
         SegmentSubscriber::new(bootstrap, pool, std::time::Duration::from_secs(1))
     }
@@ -10515,6 +10516,7 @@ mod tests {
             auth_provider: None,
             service_url_provider: None,
             dns_resolver: None,
+            routing: std::sync::OnceLock::new(),
         });
         let tls_subscriber = SegmentSubscriber::new(
             tls_bootstrap.clone(),

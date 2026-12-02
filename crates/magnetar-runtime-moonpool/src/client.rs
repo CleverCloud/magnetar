@@ -32,6 +32,7 @@ use magnetar_proto::{ConnectionConfig, OpOutcome, PendingOpKey, RequestId};
 use moonpool_core::Providers;
 use parking_lot::Mutex;
 
+use crate::binding::{HandleBinding, HandleKind};
 use crate::driver::DriverHandle;
 use crate::pool::ProxyConnectionPool;
 use crate::{
@@ -176,7 +177,7 @@ pub enum ClientError {
 /// Re-export of [`magnetar_proto::event::LookupOutcome`]. This raw accessor
 /// surfaces the terminal outcome on the bootstrap connection — `Connect`,
 /// `Redirected`, or `Failed`. A `Redirected` is a driveable outcome: the
-/// engine path `Client::lookup_topic_target_with_operation_deadline` dials the redirect target
+/// engine path `Routing::lookup_topic_target_with_operation_deadline` dials the redirect target
 /// broker and re-issues the lookup there (ADR-0039). Callers that drive the
 /// dial themselves consume the `Redirected` directly.
 pub type LookupTopicResult = LookupOutcome;
@@ -197,19 +198,10 @@ pub struct Client<P: Providers> {
     /// `proxy_through_service_url = true` on those paths still surfaces
     /// [`ClientError::ProxyUnsupportedOnUnsupervisedClient`].
     pool: Option<Arc<ProxyConnectionPool<P>>>,
-    /// `connections_per_broker` fan-out (Java `ClientBuilder#connectionsPerBroker`,
-    /// ADR-0073, issue #314). `1` (the default) keeps the historical
-    /// single-connection-per-broker behaviour. Clamped to `≥ 1` by
-    /// [`Self::with_connections_per_broker`]. When [`Self::pool`] is `None`
-    /// (the `connect_plain` / `from_parts` paths) the fan-out stays effectively
-    /// `1` because there is no pool to dial siblings through. 1:1 with the tokio
-    /// engine's identically-named field.
-    connections_per_broker: usize,
-    /// Round-robin cursor handing out the next connection index for a producer /
-    /// consumer at [`Self::resolve_target`]. A plain `AtomicUsize` (not an RNG)
-    /// so the spread is deterministic under `moonpool-sim` and matches the tokio
-    /// engine bit-for-bit (ADR-0011, differential parity).
-    connection_rr: AtomicUsize,
+    /// Lookup and connection routing, shared with the retry legs of established handles so a
+    /// handle whose bundle moved can follow it to the new owner (issue #935, ADR-0157). 1:1
+    /// with the tokio engine's field of the same name.
+    pub(crate) routing: Arc<Routing<P>>,
     /// Runtime-owned deadline provider inherited by every consumer opened
     /// through this client. Kept out of the public `ConnectionShared` layout
     /// so provider selection remains an engine concern.
@@ -225,14 +217,193 @@ pub struct Client<P: Providers> {
     _providers: std::marker::PhantomData<fn() -> P>,
 }
 
-/// Decision returned by [`Client::lookup_topic_target_with_operation_deadline`] driving where the
+/// Lookup and connection routing of one [`Client`]: the authoritative lookup with its
+/// redirect chase, the `connections_per_broker` fan-out and the per-broker pool (issue #935,
+/// ADR-0157). 1:1 with the tokio engine's `Routing`.
+///
+/// It is split out of [`Client`] so the driver's retry leg can resolve a topic's current owner
+/// exactly as the initial open does, through the `Weak` every connection of the client
+/// carries in [`ConnectionShared::routing`] (as the provider-free [`OwnerRouting`] object). It
+/// also keeps the registry of established handles' [`HandleBinding`]s, which the leg retargets
+/// when it re-homes a handle.
+///
+/// # Lock-ordering (ADR-0038, amended by ADR-0157)
+///
+/// The bindings registry is a leaf lock: nothing is acquired while it is held.
+pub(crate) struct Routing<P: Providers> {
+    /// The bootstrap connection, where every lookup starts.
+    shared: Arc<ConnectionShared>,
+    /// The client's per-broker pool; `None` on the `connect_plain` / `from_parts` paths.
+    pool: Option<Arc<ProxyConnectionPool<P>>>,
+    /// `connections_per_broker` fan-out (Java `ClientBuilder#connectionsPerBroker`,
+    /// ADR-0073, issue #314). `1` (the default) keeps the historical
+    /// single-connection-per-broker behaviour. Clamped to `≥ 1` by
+    /// [`Client::with_connections_per_broker`]. When the pool is `None`
+    /// (the `connect_plain` / `from_parts` paths) the fan-out stays effectively
+    /// `1` because there is no pool to dial siblings through. 1:1 with the tokio
+    /// engine's identically-named field.
+    connections_per_broker: AtomicUsize,
+    /// Round-robin cursor handing out the next connection index for a producer /
+    /// consumer at [`Self::resolve_target`]. A plain `AtomicUsize` (not an RNG)
+    /// so the spread is deterministic under `moonpool-sim` and matches the tokio
+    /// engine bit-for-bit (ADR-0011, differential parity).
+    connection_rr: AtomicUsize,
+    /// The client's provider-backed sleep, for lookup retry back-off and the owner
+    /// resolution's operation deadline.
+    sleep_provider: Arc<SleepProvider>,
+    /// Established handles' bindings by kind and client-wide id. Leaf lock.
+    bindings: Mutex<BindingRegistry>,
+}
+
+/// The bindings registry. Entries whose handle is gone are pruned on insert, once the map
+/// has doubled since the last prune, so registering stays amortised O(1).
+#[derive(Debug, Default)]
+struct BindingRegistry {
+    entries: std::collections::HashMap<(HandleKind, u64), std::sync::Weak<HandleBinding>>,
+    prune_at: usize,
+}
+
+/// The future [`OwnerRouting::resolve_owner`] returns.
+pub(crate) type OwnerFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<Arc<ConnectionShared>>, ClientError>> + Send + 'a>>;
+
+/// What a connection's retry leg needs from its client's [`Routing`], without naming the
+/// client's provider bundle: [`ConnectionShared`] is not generic, so it carries the routing as
+/// this object (issue #935, ADR-0157).
+pub(crate) trait OwnerRouting: Send + Sync {
+    /// Resolve which connection now serves `topic` for a handle riding `from`: the same
+    /// authoritative lookup, redirect chase and allow-list as an initial open, under one
+    /// `operation_timeout` deadline on the client's clock.
+    ///
+    /// `Ok(None)` when the owner is the broker `from` already reaches, compared by
+    /// [`magnetar_proto::lookup::target_identity`] and never by `connections_per_broker`
+    /// slot, so siblings never move; also when the answer names no identity. `Ok(Some(to))`
+    /// is the owner's connection, dialled or reused through the pool exactly as an open
+    /// would.
+    fn resolve_owner<'a>(&'a self, from: &'a ConnectionShared, topic: &'a str) -> OwnerFuture<'a>;
+
+    /// Record an established handle's binding so its retry leg can re-home it.
+    fn register_binding(&self, kind: HandleKind, id: u64, binding: &Arc<HandleBinding>);
+
+    /// Forget a handle whose last clone is gone.
+    fn unregister_binding(&self, kind: HandleKind, id: u64);
+
+    /// The live binding of a handle, if it is still registered and held by someone.
+    fn binding(&self, kind: HandleKind, id: u64) -> Option<Arc<HandleBinding>>;
+}
+
+impl<P: Providers> OwnerRouting for Routing<P> {
+    fn resolve_owner<'a>(&'a self, from: &'a ConnectionShared, topic: &'a str) -> OwnerFuture<'a> {
+        Box::pin(async move {
+            let mut deadline = self.operation_timer();
+            let mut last_broker_error = None;
+            let (target, landed_on) = self
+                .lookup_topic_target_with_operation_deadline(
+                    topic,
+                    deadline.as_mut(),
+                    &mut last_broker_error,
+                )
+                .await?;
+            let owner = self.identity_of(&target, &landed_on);
+            if owner.is_none() || owner.as_ref() == from.broker_identity.get() {
+                return Ok(None);
+            }
+            self.resolve_target(&target, &landed_on, topic)
+                .await
+                .map(Some)
+        })
+    }
+
+    fn register_binding(&self, kind: HandleKind, id: u64, binding: &Arc<HandleBinding>) {
+        let mut registry = self.bindings.lock();
+        if registry.entries.len() >= registry.prune_at {
+            registry.entries.retain(|_, entry| entry.strong_count() > 0);
+            registry.prune_at = registry.entries.len().saturating_mul(2).max(64);
+        }
+        registry.entries.insert((kind, id), Arc::downgrade(binding));
+    }
+
+    fn unregister_binding(&self, kind: HandleKind, id: u64) {
+        self.bindings.lock().entries.remove(&(kind, id));
+    }
+
+    fn binding(&self, kind: HandleKind, id: u64) -> Option<Arc<HandleBinding>> {
+        self.bindings
+            .lock()
+            .entries
+            .get(&(kind, id))
+            .and_then(std::sync::Weak::upgrade)
+    }
+}
+
+impl<P: Providers> Routing<P> {
+    /// One provider-backed `operation_timeout` timer: a caller-visible setup operation's
+    /// deadline ([`Client::operation_timer`]) and the owner resolution's (issue #935).
+    fn operation_timer(&self) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        let timeout = self.shared.inner.lock().operation_timeout();
+        let sleep = (self.sleep_provider)(timeout);
+        Box::pin(async move {
+            let _ = sleep.await;
+        })
+    }
+
+    /// The [`magnetar_proto::lookup::BrokerIdentity`] [`Self::resolve_target`] would route
+    /// `target` to; `None` for an advertised broker URL that does not parse. 1:1 with the tokio
+    /// engine.
+    fn identity_of(
+        &self,
+        target: &LookupTarget,
+        landed_on: &ConnectionShared,
+    ) -> Option<magnetar_proto::lookup::BrokerIdentity> {
+        let pool = self.pool.as_ref()?;
+        let physical;
+        let route = match target {
+            LookupTarget::Direct { broker_url: None } => {
+                magnetar_proto::lookup::RouteTarget::Direct(None)
+            }
+            LookupTarget::Direct {
+                broker_url: Some(url),
+            } => {
+                physical = direct_broker_authority(url, pool.schemeless_default_port()).ok()?;
+                magnetar_proto::lookup::RouteTarget::Direct(Some(
+                    crate::transport::split_host_port(&physical).ok()?,
+                ))
+            }
+            LookupTarget::Proxy { broker_url } => {
+                magnetar_proto::lookup::RouteTarget::Proxy(broker_url)
+            }
+        };
+        let bootstrap = crate::transport::split_host_port(pool.bootstrap_addr()).ok()?;
+        magnetar_proto::lookup::target_identity(
+            route,
+            bootstrap,
+            landed_on.broker_identity.get(),
+            true,
+        )
+    }
+
+    /// A pool-less routing over `bootstrap`, for driver unit tests.
+    #[cfg(test)]
+    pub(crate) fn for_test(bootstrap: Arc<ConnectionShared>) -> Arc<Self> {
+        Client::<P>::assemble(
+            bootstrap,
+            None,
+            None,
+            crate::tokio_sleep_provider(),
+            crate::tokio_task_spawner(),
+        )
+        .routing
+    }
+}
+
+/// Decision returned by [`Routing::lookup_topic_target_with_operation_deadline`] driving where the
 /// data ops for the resolved topic should ride (ADR-0039). Mirror of the tokio engine's
 /// `LookupTarget` — the moonpool [`Client::lookup_topic`] accessor still returns the raw
 /// `LookupOutcome` so existing callers keep their full proto view; runtime code (producer /
 /// consumer open paths) uses this routing-decision enum instead.
 ///
 /// Both routing shapes ride through the moonpool [`ProxyConnectionPool`] (see
-/// [`Client::resolve_target`]). ADR-0039 §"Multi-broker DIRECT routing (2026-06-01)" documents
+/// [`Routing::resolve_target`]). ADR-0039 §"Multi-broker DIRECT routing (2026-06-01)" documents
 /// the symmetry with the tokio engine.
 #[derive(Debug, Clone)]
 pub(crate) enum LookupTarget {
@@ -268,23 +439,58 @@ impl<P: Providers> Client<P> {
     /// Single field-initialisation site shared by [`Self::connect_plain`],
     /// [`Self::connect_plain_supervised`], and [`Self::from_parts`]. Seeds the
     /// default `connections_per_broker` (1) and a fresh round-robin cursor.
+    ///
+    /// A pooled client stamps its routing and the bootstrap's
+    /// [`BrokerIdentity`](magnetar_proto::lookup::BrokerIdentity) on the bootstrap connection,
+    /// and hands the routing to the pool so every pooled connection carries it too (issue
+    /// #935, ADR-0157): the retry leg of an established handle on any of them can then resolve
+    /// the topic's owner and re-home the handle. A pool-less client has nowhere else to go, so
+    /// its connection stays unstamped and its legs re-attach in place. 1:1 with the tokio
+    /// engine.
     fn assemble(
         shared: Arc<ConnectionShared>,
-        driver: DriverHandle,
+        driver: Option<DriverHandle>,
         pool: Option<Arc<ProxyConnectionPool<P>>>,
         sleep_provider: Arc<SleepProvider>,
         task_spawner: Arc<TaskSpawner>,
     ) -> Self {
+        let routing = Arc::new(Routing {
+            shared: shared.clone(),
+            pool: pool.clone(),
+            connections_per_broker: AtomicUsize::new(1),
+            connection_rr: AtomicUsize::new(0),
+            sleep_provider: sleep_provider.clone(),
+            bindings: Mutex::default(),
+        });
+        if let Some(pool) = &pool {
+            let weak: std::sync::Weak<dyn OwnerRouting> = Arc::downgrade(&routing) as _;
+            let _ = shared.routing.set(weak.clone());
+            let _ = shared
+                .broker_identity
+                .set(magnetar_proto::lookup::BrokerIdentity::Bootstrap);
+            pool.set_routing(weak);
+        }
         Self {
             shared,
-            driver: Mutex::new(Some(driver)),
+            driver: Mutex::new(driver),
             pool,
-            connections_per_broker: 1,
-            connection_rr: AtomicUsize::new(0),
+            routing,
             sleep_provider,
             task_spawner,
             _providers: std::marker::PhantomData,
         }
+    }
+
+    /// Set the `connections_per_broker` fan-out (Java
+    /// `ClientBuilder#connectionsPerBroker`, ADR-0073, issue #314). `n` is
+    /// clamped to `≥ 1`; `1` (the default) keeps the historical
+    /// single-connection-per-broker behaviour. 1:1 with the tokio engine.
+    #[must_use]
+    pub fn with_connections_per_broker(self, n: usize) -> Self {
+        self.routing
+            .connections_per_broker
+            .store(n.max(1), Ordering::Relaxed);
+        self
     }
 
     /// Connect to a Pulsar broker over the moonpool [`NetworkProvider`] and
@@ -362,11 +568,12 @@ impl<P: Providers> Client<P> {
             service_url_provider,
             dns_resolver,
             schemeless_default_port: 6650,
+            routing: Arc::default(),
         };
         let pool = ProxyConnectionPool::new(factory);
         Ok(Self::assemble(
             shared,
-            driver,
+            Some(driver),
             Some(pool),
             sleep_provider_from_time(engine.providers().time().clone()),
             task_spawner_from_task(engine.providers().task().clone()),
@@ -411,10 +618,11 @@ impl<P: Providers> Client<P> {
             service_url_provider,
             dns_resolver,
             schemeless_default_port: 6651,
+            routing: Arc::default(),
         };
         Ok(Self::assemble(
             shared,
-            driver,
+            Some(driver),
             Some(ProxyConnectionPool::new(factory)),
             sleep_provider_from_time(engine.providers().time().clone()),
             task_spawner_from_task(engine.providers().task().clone()),
@@ -435,7 +643,7 @@ impl<P: Providers> Client<P> {
     pub fn from_parts(shared: Arc<ConnectionShared>, driver: DriverHandle) -> Self {
         Self::assemble(
             shared,
-            driver,
+            Some(driver),
             None,
             tokio_sleep_provider(),
             tokio_task_spawner(),
@@ -456,7 +664,7 @@ impl<P: Providers> Client<P> {
     ) -> Self {
         Self::assemble(
             shared,
-            driver,
+            Some(driver),
             None,
             sleep_provider_from_time(providers.time().clone()),
             task_spawner_from_task(providers.task().clone()),
@@ -520,11 +728,7 @@ impl<P: Providers> Client<P> {
     /// Create one provider-backed timer for a caller-visible setup operation.
     #[doc(hidden)]
     pub fn operation_timer(&self) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
-        let timeout = self.shared.inner.lock().operation_timeout();
-        let sleep = (self.sleep_provider)(timeout);
-        Box::pin(async move {
-            let _ = sleep.await;
-        })
+        self.routing.operation_timer()
     }
 
     /// Spawn `task` on the [`moonpool_core::TaskProvider`] this client was built over, so a
@@ -628,7 +832,9 @@ impl<P: Providers> Client<P> {
             pool_entries.join().await;
         }
     }
+}
 
+impl<P: Providers> Routing<P> {
     /// Resolve a lookup into a routing decision (ADR-0039), driving the
     /// redirect-dial loop end-to-end.
     ///
@@ -787,26 +993,17 @@ impl<P: Providers> Client<P> {
         }
     }
 
-    /// Set the `connections_per_broker` fan-out (Java
-    /// `ClientBuilder#connectionsPerBroker`, ADR-0073, issue #314). `n` is
-    /// clamped to `≥ 1`; `1` (the default) keeps the historical
-    /// single-connection-per-broker behaviour. 1:1 with the tokio engine.
-    #[must_use]
-    pub fn with_connections_per_broker(mut self, n: usize) -> Self {
-        self.connections_per_broker = n.max(1);
-        self
-    }
-
     /// Round-robin the next connection index in `[0, connections_per_broker)` for
     /// a producer / consumer. Returns `0` when fan-out is disabled
     /// (`connections_per_broker <= 1`) or when there is no pool to dial siblings
     /// through, so those paths never touch the atomic and stay byte-identical to
     /// the pre-#314 client. 1:1 with the tokio engine.
     fn pick_connection_index(&self) -> usize {
-        if self.connections_per_broker <= 1 || self.pool.is_none() {
+        let connections_per_broker = self.connections_per_broker.load(Ordering::Relaxed);
+        if connections_per_broker <= 1 || self.pool.is_none() {
             return 0;
         }
-        self.connection_rr.fetch_add(1, Ordering::Relaxed) % self.connections_per_broker
+        self.connection_rr.fetch_add(1, Ordering::Relaxed) % connections_per_broker
     }
 
     /// Resolve the bootstrap broker's connection for `index`. Index `0` is the
@@ -972,14 +1169,16 @@ impl<P: Providers> Client<P> {
             crate::pool::get_or_open(pool.clone(), broker_url, &physical, None, index).await?;
         Ok(shared)
     }
+}
 
+impl<P: Providers> Client<P> {
     /// Issue a `CommandLookupTopic` against the bootstrap connection and await
     /// the broker's response.
     ///
     /// `authoritative` should be `false` for a fresh lookup. The returned
     /// [`LookupTopicResult`] is the terminal outcome on this connection — one
     /// of `Connect` / `Redirected` / `Failed`. On `Redirected` the engine
-    /// (via `Self::lookup_topic_target_with_operation_deadline`) dials the redirect target and
+    /// (via `Routing::lookup_topic_target_with_operation_deadline`) dials the redirect target and
     /// re-issues there; this raw accessor surfaces the `Redirected` as-is for
     /// callers that route the dial themselves.
     ///
@@ -1016,6 +1215,7 @@ impl<P: Providers> Client<P> {
     ) -> Result<LookupTopicResult, ClientError> {
         let mut retry_state = LookupRetryState::default();
         let outcome = self
+            .routing
             .issue_lookup_on(
                 &self.shared,
                 topic,
@@ -1040,7 +1240,9 @@ impl<P: Providers> Client<P> {
             ))),
         }
     }
+}
 
+impl<P: Providers> Routing<P> {
     /// Issue one `CommandLookupTopic` against `shared` and await its terminal
     /// [`OpOutcome`], with the bounded `SessionLost` re-issue loop
     /// (ADR-0060). `redirect_budget` is `None` for the
@@ -1173,7 +1375,9 @@ impl<P: Providers> Client<P> {
             return Ok(outcome);
         }
     }
+}
 
+impl<P: Providers> Client<P> {
     /// Query the broker for the number of partitions of `topic`. Returns
     /// `0` for non-partitioned topics. Mirrors Java
     /// `PulsarClient#getPartitionsForTopic`.
@@ -2279,7 +2483,7 @@ impl Drop for TopicWatcherLease {
 /// Mirrors `magnetar_runtime_tokio::client::preferred_broker_url` in
 /// scheme-strip shape (moonpool prefers `broker_service_url` where tokio's
 /// TLS-posture pick differs — see
-/// [`Client::lookup_topic_target_with_operation_deadline`]) but **not** in
+/// [`Routing::lookup_topic_target_with_operation_deadline`]) but **not** in
 /// error behaviour: `preferred_broker_url` warns and forwards an unrecognised
 /// scheme unchanged, relying on the downstream proxy's
 /// `validateBrokerTarget()` to reject it, which this helper deliberately does
@@ -2358,14 +2562,12 @@ pub(crate) fn direct_broker_authority(
 #[cfg(test)]
 mod tests {
     use std::future::Future as _;
-    use std::sync::atomic::AtomicUsize;
     use std::task::Context;
     use std::time::{Duration, Instant};
 
     use bytes::BytesMut;
     use magnetar_proto::{ConnectionConfig, encode_command, pb};
     use moonpool_core::TokioProviders;
-    use parking_lot::Mutex;
 
     use super::{
         Client, ClientError, LookupIssue, LookupRetryState, LookupTopicResult, TopicWatcherLease,
@@ -2395,16 +2597,13 @@ mod tests {
         );
         while shared.inner.lock().poll_event().is_some() {}
         let _ = shared.inner.lock().poll_transmit();
-        Client {
+        Client::assemble(
             shared,
-            driver: Mutex::new(None),
-            pool: None,
-            connections_per_broker: 1,
-            connection_rr: AtomicUsize::new(0),
-            sleep_provider: crate::tokio_sleep_provider(),
-            task_spawner: crate::tokio_task_spawner(),
-            _providers: std::marker::PhantomData,
-        }
+            None,
+            None,
+            crate::tokio_sleep_provider(),
+            crate::tokio_task_spawner(),
+        )
     }
 
     fn apply_ordinary_broker_command(
@@ -2657,16 +2856,13 @@ mod tests {
         ));
         assert!(shared.inner.lock().poll_event().is_none());
         let _ = shared.inner.lock().poll_transmit();
-        let client: Client<TokioProviders> = Client {
-            shared: shared.clone(),
-            driver: Mutex::new(None),
-            pool: None,
-            connections_per_broker: 1,
-            connection_rr: AtomicUsize::new(0),
-            sleep_provider: crate::tokio_sleep_provider(),
-            task_spawner: crate::tokio_task_spawner(),
-            _providers: std::marker::PhantomData,
-        };
+        let client: Client<TokioProviders> = Client::assemble(
+            shared.clone(),
+            None,
+            None,
+            crate::tokio_sleep_provider(),
+            crate::tokio_task_spawner(),
+        );
         let mut pending = Box::pin(client.scalable_topic_subscribe(
             "topic://public/default/scaled",
             "workers",
@@ -2827,16 +3023,13 @@ mod tests {
             conn.handle_bytes(Instant::now(), &frame)
                 .expect("complete handshake");
         }
-        let client: Client<TokioProviders> = Client {
-            shared: shared.clone(),
-            driver: Mutex::new(None),
-            pool: None,
-            connections_per_broker: 1,
-            connection_rr: AtomicUsize::new(0),
-            sleep_provider: crate::tokio_sleep_provider(),
-            task_spawner: crate::tokio_task_spawner(),
-            _providers: std::marker::PhantomData,
-        };
+        let client: Client<TokioProviders> = Client::assemble(
+            shared.clone(),
+            None,
+            None,
+            crate::tokio_sleep_provider(),
+            crate::tokio_task_spawner(),
+        );
         let emit = |command: pb::BaseCommand| {
             let mut frame = BytesMut::new();
             encode_command(&mut frame, &command).expect("encode broker command");
@@ -2981,16 +3174,13 @@ mod tests {
                 conn.handle_bytes(Instant::now(), &frame)
                     .expect("complete handshake");
             }
-            let client: Client<TokioProviders> = Client {
-                shared: shared.clone(),
-                driver: Mutex::new(None),
-                pool: None,
-                connections_per_broker: 1,
-                connection_rr: AtomicUsize::new(0),
-                sleep_provider: crate::tokio_sleep_provider(),
-                task_spawner: crate::tokio_task_spawner(),
-                _providers: std::marker::PhantomData,
-            };
+            let client: Client<TokioProviders> = Client::assemble(
+                shared.clone(),
+                None,
+                None,
+                crate::tokio_sleep_provider(),
+                crate::tokio_task_spawner(),
+            );
             let emit = |command: pb::BaseCommand| {
                 let mut frame = BytesMut::new();
                 encode_command(&mut frame, &command).expect("encode broker command");
@@ -3101,20 +3291,17 @@ mod tests {
             conn.handle_bytes(Instant::now(), &frame)
                 .expect("complete handshake");
         }
-        let client: Client<TokioProviders> = Client {
-            shared: shared.clone(),
-            driver: Mutex::new(None),
-            pool: None,
-            connections_per_broker: 1,
-            connection_rr: AtomicUsize::new(0),
-            sleep_provider: crate::tokio_sleep_provider(),
-            task_spawner: crate::tokio_task_spawner(),
-            _providers: std::marker::PhantomData,
-        };
+        let client: Client<TokioProviders> = Client::assemble(
+            shared.clone(),
+            None,
+            None,
+            crate::tokio_sleep_provider(),
+            crate::tokio_task_spawner(),
+        );
         let mut deadline = Box::pin(std::future::pending::<()>());
         let mut retry_state = LookupRetryState::default();
         let mut last_broker_error = None;
-        let mut lookup = Box::pin(client.issue_lookup_on(
+        let mut lookup = Box::pin(client.routing.issue_lookup_on(
             &shared,
             "persistent://public/default/terminal-session-lost",
             LookupIssue::Initial {

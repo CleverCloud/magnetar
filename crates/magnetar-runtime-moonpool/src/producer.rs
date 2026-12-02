@@ -49,13 +49,17 @@ use magnetar_proto::{
 };
 use moonpool_core::Providers;
 
-use crate::client::{Client, ClientError, operation_deadline_error, operation_deadline_expired};
+use crate::binding::{HandleBinding, HandleKind};
+use crate::client::{
+    Client, ClientError, OwnerRouting, operation_deadline_error, operation_deadline_expired,
+};
 use crate::crypto::MessageEncryptor;
 use crate::{ConnectionShared, EngineError};
 
 /// User-facing producer handle, moonpool engine flavour.
 ///
-/// Holds an [`Arc<ConnectionShared>`] plus a [`magnetar_proto::ProducerHandle`]
+/// Holds a binding to the [`ConnectionShared`] the producer currently rides (it can move when
+/// the topic's owner changes, issue #935) plus a [`magnetar_proto::ProducerHandle`]
 /// — cheap to clone (Arc bump). Caller-facing futures park on the sans-io
 /// state machine's `Waker` slab, never on channels.
 ///
@@ -69,7 +73,11 @@ use crate::{ConnectionShared, EngineError};
 /// state (`send`, `flush`, `close`, …) take `shared.inner.lock()`. Acquisition
 /// order: **global → per-slot, never the reverse**.
 pub struct Producer<P: Providers> {
-    pub(crate) shared: Arc<ConnectionShared>,
+    /// The connection this producer currently rides. An established producer whose topic
+    /// moved to another broker is re-homed by its retry leg, which retargets this binding
+    /// (issue #935, ADR-0157), so per-handle work goes through it rather than through a fixed
+    /// connection. 1:1 with the tokio engine.
+    pub(crate) binding: Arc<HandleBinding>,
     pub(crate) handle: ProducerHandle,
     /// Direct handle to this producer's per-slot state, cloned from the
     /// Connection's registry at create time.
@@ -119,25 +127,35 @@ pub struct Producer<P: Providers> {
 /// of `magnetar_runtime_tokio::producer::ProducerCloseGuard`.
 #[derive(Debug)]
 pub(crate) struct ProducerCloseGuard {
-    shared: Arc<ConnectionShared>,
+    binding: Arc<HandleBinding>,
     handle: ProducerHandle,
     slot: Arc<magnetar_proto::ProducerSlot>,
 }
 
 impl Drop for ProducerCloseGuard {
     fn drop(&mut self) {
+        // Issue #935: the last clone is gone, so no retry leg may re-home this producer.
+        if let Some(routing) = self
+            .binding
+            .current()
+            .routing
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+        {
+            routing.unregister_binding(HandleKind::Producer, self.handle.0);
+        }
         // ADR-0038 lock order: the per-slot probe drops its guard before the
         // global Connection mutex is taken (sequential, never nested).
         let already_closed = self.slot.state.lock().closed;
         if already_closed {
             return;
         }
-        {
-            let mut conn = self.shared.inner.lock();
+        let shared = self.binding.with_locked(|shared, conn| {
             let _ = conn.close_producer_forget(self.handle);
-        }
-        self.shared.operation_cancel_notify.notify_waiters();
-        self.shared.driver_waker.notify_one();
+            shared.clone()
+        });
+        shared.operation_cancel_notify.notify_waiters();
+        shared.driver_waker.notify_one();
         tracing::debug!(
             topic = %self.slot.identity.topic,
             handle = ?self.handle,
@@ -149,7 +167,7 @@ impl Drop for ProducerCloseGuard {
 impl<P: Providers> Clone for Producer<P> {
     fn clone(&self) -> Self {
         Self {
-            shared: self.shared.clone(),
+            binding: self.binding.clone(),
             handle: self.handle,
             slot: self.slot.clone(),
             compression: self.compression,
@@ -182,13 +200,14 @@ impl<P: Providers> Producer<P> {
         compression: CompressionKind,
         encryptor: Option<Arc<dyn MessageEncryptor>>,
     ) -> Self {
+        let binding = HandleBinding::new(shared);
         let close_guard = Arc::new(ProducerCloseGuard {
-            shared: shared.clone(),
+            binding: binding.clone(),
             handle,
             slot: slot.clone(),
         });
         Self {
-            shared,
+            binding,
             handle,
             slot,
             compression,
@@ -249,7 +268,7 @@ impl<P: Providers> Producer<P> {
     /// the full per-producer lifecycle.
     #[must_use]
     pub fn is_connected(&self) -> bool {
-        self.shared.inner.lock().is_connected()
+        self.binding.current().inner.lock().is_connected()
     }
 
     /// `true` once this producer can never send again because of the broker or the
@@ -262,7 +281,8 @@ impl<P: Providers> Producer<P> {
     pub fn is_terminal(&self) -> bool {
         self.slot.terminal_failure().is_some()
             || self
-                .shared
+                .binding
+                .current()
                 .no_driver
                 .load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -301,7 +321,11 @@ impl<P: Providers> Producer<P> {
     /// `Producer#getLastDisconnectedTimestamp`.
     #[must_use]
     pub fn last_disconnected_timestamp(&self) -> Option<std::time::SystemTime> {
-        self.shared.inner.lock().last_disconnected_timestamp()
+        self.binding
+            .current()
+            .inner
+            .lock()
+            .last_disconnected_timestamp()
     }
 
     /// Number of in-flight sends (queued and not yet acked by the broker).
@@ -319,10 +343,8 @@ impl<P: Providers> Producer<P> {
     /// acknowledgement that moves them back (ADR-0137).
     #[must_use]
     pub fn pending_count(&self) -> usize {
-        self.shared
-            .inner
-            .lock()
-            .producer_unacknowledged_count(self.handle)
+        self.binding
+            .with_locked(|_, conn| conn.producer_unacknowledged_count(self.handle))
     }
 
     /// Last sequence id this client has pushed onto the wire. Returns `-1`
@@ -430,7 +452,7 @@ impl<P: Providers> Producer<P> {
         // bit-for-bit on the `publish_time` field. Mirrors the tokio
         // engine's snapshot semantics — same callsite, different
         // backing clock.
-        let publish_time_ms = self.shared.now_wall_clock_ms();
+        let publish_time_ms = self.binding.current().now_wall_clock_ms();
 
         // The moonpool engine does not yet ship a compression codec stack.
         // The state machine still stamps `metadata.compression` based on the
@@ -446,7 +468,6 @@ impl<P: Providers> Producer<P> {
                 "send rejected: compression not yet wired on the moonpool engine"
             );
             return SendFut {
-                shared: self.shared.clone(),
                 handle: self.handle,
                 state: SendState::Failed {
                     error: Some(ClientError::Other(format!(
@@ -472,7 +493,6 @@ impl<P: Providers> Producer<P> {
                     // Payload and key material are never logged.
                     tracing::debug!(error = %err, "send rejected: encryption failed");
                     return SendFut {
-                        shared: self.shared.clone(),
                         handle: self.handle,
                         state: SendState::Failed {
                             error: Some(ClientError::Other(format!("encrypt: {err}"))),
@@ -494,18 +514,17 @@ impl<P: Providers> Producer<P> {
         //    the client makes room. Wake order under `SimProviders` is registration order
         //    (ADR-0022).
         let payload_len = msg.payload.len() as u64;
-        match self.shared.memory_limit.try_reserve(payload_len) {
+        let memory_limit = self.binding.current().memory_limit.clone();
+        match memory_limit.try_reserve(payload_len) {
             Ok(reservation) => self.queue_send(msg, publish_time_ms, reservation),
             Err(exceeded)
-                if self.shared.memory_limit.policy()
-                    == magnetar_proto::MemoryLimitPolicy::FailImmediately =>
+                if memory_limit.policy() == magnetar_proto::MemoryLimitPolicy::FailImmediately =>
             {
                 // Caller-visible rejection whose rate scales with send
                 // throughput under overload — `debug!` per ADR-0054 §2.1
                 // (never `warn!` on a per-message path).
                 tracing::debug!(payload_len, "send rejected: memory limit exceeded");
                 SendFut {
-                    shared: self.shared.clone(),
                     handle: self.handle,
                     state: SendState::Failed {
                         error: Some(ClientError::Engine(EngineError::MemoryLimitExceeded {
@@ -520,7 +539,6 @@ impl<P: Providers> Producer<P> {
             // never `.await` (e.g. `Pin::poll` from a custom executor) still
             // get a future they can drive.
             Err(_) => SendFut {
-                shared: self.shared.clone(),
                 handle: self.handle,
                 state: SendState::Reserving {
                     msg: Box::new(msg),
@@ -528,6 +546,7 @@ impl<P: Providers> Producer<P> {
                     bytes: payload_len,
                     waiter: None,
                     slot: self.slot.clone(),
+                    binding: self.binding.clone(),
                 },
             },
         }
@@ -599,13 +618,16 @@ impl<P: Providers> Producer<P> {
         // SimProviders it advances only as the simulator ticks. Mirrors
         // the tokio engine which captures `Instant::now` directly.
         let payload_len = msg.payload.len();
-        let now = self.shared.now_instant();
+        let now = self.binding.current().now_instant();
         let result = self
             .slot
             .try_queue_send_reserved(msg, reservation, publish_time_ms, now);
 
-        // Wake the driver so it can drain the freshly-queued frame.
-        self.shared.driver_waker.notify_one();
+        // Wake the driver so it can drain the freshly-queued frame. The binding is read after
+        // the queue: a re-home that moved the slot before this read already woke the new
+        // owner's driver (issue #935).
+        let shared = self.binding.current();
+        shared.driver_waker.notify_one();
 
         match result {
             Ok(seq) => {
@@ -623,11 +645,11 @@ impl<P: Providers> Producer<P> {
                 // is a cached callsite check (ADR-0038 stays intact).
                 tracing::trace!(sequence_id = seq.0, payload_len, "send queued");
                 SendFut {
-                    shared: self.shared.clone(),
                     handle: self.handle,
                     state: SendState::Pending {
                         sequence_id: seq,
                         slot: self.slot.clone(),
+                        binding: self.binding.clone(),
                     },
                 }
             }
@@ -642,9 +664,8 @@ impl<P: Providers> Producer<P> {
                 // driver-less connection (ADR-0059's `no_driver` latch, set only on a terminal
                 // drop that also closed the slot), then a user-closed clone. Anything else is
                 // a per-message rejection (e.g. message too large).
-                let error = rejected_send_error(&self.shared, &self.slot, &err);
+                let error = rejected_send_error(&shared, &self.slot, &err);
                 SendFut {
-                    shared: self.shared.clone(),
                     handle: self.handle,
                     state: SendState::Failed { error: Some(error) },
                 }
@@ -670,13 +691,12 @@ impl<P: Providers> Producer<P> {
         // ADR-0011 — invariant #3. Both clocks routed through the
         // engine's providers (host clock under TokioProviders, virtual
         // clock under SimProviders).
-        let publish_time_ms = self.shared.now_wall_clock_ms();
-        {
-            let now = self.shared.now_instant();
-            let mut conn = self.shared.inner.lock();
+        let current = self.binding.current();
+        let publish_time_ms = current.now_wall_clock_ms();
+        let now = current.now_instant();
+        self.binding.with_locked_then_wake(|conn| {
             conn.flush_producer(self.handle, publish_time_ms, now);
-        }
-        self.shared.driver_waker.notify_one();
+        });
 
         // Drain by waiting on the driver waker until the producer has no
         // unacknowledged send: neither in its live pending queue nor in the
@@ -698,8 +718,19 @@ impl<P: Providers> Producer<P> {
         // It is deliberately not `enable()`d ahead of the read: `enable()` would take a
         // `notify_one` permit another task's `send` or `close` stored for the driver even when
         // the read finds nothing to wait for (ADR-0155).
+        //
+        // A re-home (issue #935, ADR-0157) retargets the binding and then pulses the old
+        // connection's waiters, never the new one's. So the `Notified` is taken on the
+        // snapshotted connection and the generation is re-checked once it exists: a move that
+        // landed before it would have pulsed nobody this flush listens to, so the loop re-reads
+        // the binding instead of parking on a connection the producer has left; a move that
+        // lands after it pulses this very `Notified`. 1:1 with the tokio engine.
         loop {
-            let notified = self.shared.driver_waker.notified();
+            let (shared, generation) = self.binding.snapshot();
+            let notified = shared.driver_waker.notified();
+            if self.binding.moved_since(generation) {
+                continue;
+            }
             if self.pending_count() == 0 {
                 return Ok(());
             }
@@ -722,21 +753,17 @@ impl<P: Providers> Producer<P> {
         // only when `is_closed()` AND `no_driver`, so a supervised connection
         // mid reconnect still closes the producer transparently. 1:1 with the
         // tokio engine.
-        self.shared.fail_if_no_driver()?;
+        self.binding.current().fail_if_no_driver()?;
         // Snapshot identity for the lifecycle record before the round-trip.
         let topic = self.slot.identity.topic.clone();
         let producer_name = self.slot.state.lock().name.clone().unwrap_or_default();
-        let request_id = {
-            let mut conn = self.shared.inner.lock();
-            conn.close_producer(self.handle)
-        };
-        self.shared.operation_cancel_notify.notify_waiters();
-        self.shared.driver_waker.notify_one();
-        let outcome = RequestFut {
-            shared: self.shared.clone(),
-            request_id,
-        }
-        .await;
+        // The close is a request: it is answered on the connection it was issued on.
+        let (shared, request_id) = self
+            .binding
+            .with_locked(|shared, conn| (shared.clone(), conn.close_producer(self.handle)));
+        shared.operation_cancel_notify.notify_waiters();
+        shared.driver_waker.notify_one();
+        let outcome = RequestFut { shared, request_id }.await;
         match outcome {
             OpOutcome::Success { .. } => {
                 // Lifecycle record (ADR-0054).
@@ -775,11 +802,8 @@ impl<P: Providers> Producer<P> {
         version: Option<bytes::Bytes>,
     ) -> Result<magnetar_proto::pb::Schema, ClientError> {
         let topic = self
-            .shared
-            .inner
-            .lock()
-            .producer_topic(self.handle)
-            .map(str::to_owned)
+            .binding
+            .with_locked(|_, conn| conn.producer_topic(self.handle).map(str::to_owned))
             .ok_or_else(|| {
                 ClientError::Other(format!(
                     "get_schema: producer handle {:?} is no longer registered",
@@ -788,16 +812,13 @@ impl<P: Providers> Producer<P> {
             })?;
         // Per-operation internals — `debug!` per ADR-0054 §2.1.
         tracing::debug!(topic = %topic, "schema lookup");
+        let shared = self.binding.current();
         let request_id = {
-            let mut conn = self.shared.inner.lock();
+            let mut conn = shared.inner.lock();
             conn.get_schema(&topic, version)
         };
-        self.shared.driver_waker.notify_one();
-        let outcome = RequestFut {
-            shared: self.shared.clone(),
-            request_id,
-        }
-        .await;
+        shared.driver_waker.notify_one();
+        let outcome = RequestFut { shared, request_id }.await;
         match outcome {
             OpOutcome::GetSchemaResponse { result, .. } => match result {
                 Ok((schema, _version)) => Ok(schema),
@@ -884,14 +905,15 @@ impl<P: Providers + Send + Sync> Client<P> {
         // `PulsarClientImpl#createProducerAsync`.
         //
         // ADR-0039 routing: detect `proxy_through_service_url = true` via
-        // [`Client::lookup_topic_target_with_operation_deadline`], then dispatch via
-        // [`Client::resolve_target`].
+        // [`Routing::lookup_topic_target_with_operation_deadline`], then dispatch via
+        // [`Routing::resolve_target`].
         // On a client built via `connect_plain_supervised`, the `Proxy` branch routes
         // through the per-broker connection pool (`crate::pool`); on `connect_plain` /
         // `from_parts` clients the pool is `None` and the branch surfaces
         // `ProxyUnsupportedOnUnsupervisedClient`.
         loop {
             let (target, landed_on) = self
+                .routing
                 .lookup_topic_target_with_operation_deadline(
                     &req.topic,
                     deadline.as_mut(),
@@ -906,7 +928,7 @@ impl<P: Providers + Send + Sync> Client<P> {
                         last_broker_error.clone(),
                     ));
                 }
-                result = self.resolve_target(&target, &landed_on, &req.topic) => result?,
+                result = self.routing.resolve_target(&target, &landed_on, &req.topic) => result?,
             };
             target_shared.fail_if_no_driver()?;
             if operation_deadline_expired(deadline.as_mut()) {
@@ -952,13 +974,14 @@ impl<P: Providers + Send + Sync> Client<P> {
                         access_mode = ?slot.identity.access_mode,
                         "producer created"
                     );
-                    return Ok(Producer::assemble(
-                        target_shared,
-                        handle,
-                        slot,
-                        compression,
-                        encryptor,
-                    ));
+                    let producer =
+                        Producer::assemble(target_shared, handle, slot, compression, encryptor);
+                    self.routing.register_binding(
+                        HandleKind::Producer,
+                        handle.0,
+                        &producer.binding,
+                    );
+                    return Ok(producer);
                 }
                 Err(ClientError::Broker { code, message })
                     if magnetar_proto::is_retryable_broker_error(
@@ -1045,7 +1068,6 @@ impl Drop for PendingProducerOpenGuard {
 /// [`ConnectionShared::memory_limit`]: crate::ConnectionShared::memory_limit
 #[derive(Debug)]
 pub struct SendFut {
-    shared: Arc<ConnectionShared>,
     handle: ProducerHandle,
     state: SendState,
 }
@@ -1057,6 +1079,9 @@ enum SendState {
         sequence_id: SequenceId,
         /// The producer slot, to type a terminal outcome (issue #935).
         slot: Arc<magnetar_proto::ProducerSlot>,
+        /// The producer's binding: a re-home moves the send's outcome and waker with the
+        /// producer, so the outcome is read wherever the producer rides now (issue #935).
+        binding: Arc<HandleBinding>,
     },
     /// `send()` returned an error synchronously (e.g. producer not yet
     /// open, compression not wired). We surface it on the first `poll`.
@@ -1077,30 +1102,40 @@ enum SendState {
         waiter: Option<magnetar_proto::MemoryWaiterId>,
         /// The producer slot, to map a rejection by its cause (issue #935).
         slot: Arc<magnetar_proto::ProducerSlot>,
+        /// The producer's binding, which names the connection to wake once queued (issue #935).
+        binding: Arc<HandleBinding>,
     },
 }
 
 impl Drop for SendFut {
     fn drop(&mut self) {
-        if let SendState::Pending { sequence_id, .. } = self.state {
-            self.shared
-                .inner
-                .lock()
-                .abandon_send(self.handle, sequence_id);
+        if let SendState::Pending {
+            sequence_id,
+            binding,
+            ..
+        } = &self.state
+        {
+            binding.with_locked(|_, conn| conn.abandon_send(self.handle, *sequence_id));
         }
         // Dropped while `ProducerBlock` still held the send back: the
         // message never reached the state machine, so it is cancelled —
         // never published, no error surfaced (ADR-0111). Cancel the
         // registration so a later release does not wake a dead future; a
         // drained (stale) id is a no-op. 1:1 with the tokio engine.
-        if let SendState::Reserving { bytes, waiter, .. } = &self.state {
+        if let SendState::Reserving {
+            bytes,
+            waiter,
+            binding,
+            ..
+        } = &self.state
+        {
             tracing::debug!(
                 producer_id = self.handle.0,
                 payload_len = *bytes,
                 "send dropped while waiting for memory budget; message not published"
             );
             if let Some(waiter) = waiter {
-                self.shared.memory_limit.cancel_waiter(*waiter);
+                binding.current().memory_limit.cancel_waiter(*waiter);
             }
         }
     }
@@ -1113,13 +1148,18 @@ impl Future for SendFut {
         // Snapshot fields before borrowing `state` mutably to keep the
         // borrow checker happy.
         let handle = self.handle;
-        let shared = self.shared.clone();
 
         // `Reserving` needs to move `msg` out of `self.state`; handle it
         // before the borrow.
-        if let SendState::Reserving { bytes, waiter, .. } = &mut self.state {
-            let Poll::Ready(reservation) =
-                shared.memory_limit.poll_reserve(*bytes, waiter, cx.waker())
+        if let SendState::Reserving {
+            bytes,
+            waiter,
+            binding,
+            ..
+        } = &mut self.state
+        {
+            let memory_limit = binding.current().memory_limit.clone();
+            let Poll::Ready(reservation) = memory_limit.poll_reserve(*bytes, waiter, cx.waker())
             else {
                 return Poll::Pending;
             };
@@ -1130,6 +1170,7 @@ impl Future for SendFut {
                 msg,
                 publish_time_ms,
                 slot,
+                binding,
                 ..
             } = reserved
             {
@@ -1138,8 +1179,9 @@ impl Future for SendFut {
                 // proto state machine. The same per-slot hot path as
                 // `Producer::queue_send` (ADR-0038), so a rejection keeps its typed cause
                 // and maps exactly like the fast path (issue #935). Mirror of tokio.
-                let now = shared.now_instant();
+                let now = binding.current().now_instant();
                 let result = slot.try_queue_send_reserved(*msg, reservation, publish_time_ms, now);
+                let shared = binding.current();
                 shared.driver_waker.notify_one();
                 match result {
                     // Fall through to the normal match so we attempt to
@@ -1148,6 +1190,7 @@ impl Future for SendFut {
                         self.state = SendState::Pending {
                             sequence_id: seq,
                             slot,
+                            binding,
                         };
                     }
                     // The state machine rejected the send and released the
@@ -1166,16 +1209,24 @@ impl Future for SendFut {
                     .unwrap_or_else(|| ClientError::Other("send future polled after error".into()));
                 Poll::Ready(Err(err))
             }
-            SendState::Pending { sequence_id, slot } => {
+            SendState::Pending {
+                sequence_id,
+                slot,
+                binding,
+            } => {
                 let key = PendingOpKey::Send(handle, *sequence_id);
                 let slot = slot.clone();
-                let mut conn = shared.inner.lock();
-                if let Some(outcome) = conn.take_outcome(key) {
-                    drop(conn);
+                let outcome = binding.with_locked(|_, conn| {
+                    let outcome = conn.take_outcome(key);
+                    if outcome.is_none() {
+                        conn.register_waker(key, cx.waker().clone());
+                    }
+                    outcome
+                });
+                if let Some(outcome) = outcome {
                     self.state = SendState::Completed;
                     Poll::Ready(translate_send_outcome(outcome, &slot))
                 } else {
-                    conn.register_waker(key, cx.waker().clone());
                     Poll::Pending
                 }
             }

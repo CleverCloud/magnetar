@@ -719,6 +719,99 @@ fn refused_adoption_restores_identically() {
     assert!(frames.contains(&(None, Some(0))));
 }
 
+/// The broker accepts a seek and then rejects the seek's re-subscribe while the bundle moves:
+/// returns the seek waiter's failed request id the driver's retry leg carries.
+fn failed_post_seek_consumer(conn: &mut Connection, handle: ConsumerHandle) -> RequestId {
+    let seek = conn.seek(handle, SeekTarget::PublishTime(0));
+    subscribe_success(conn, seek);
+    assert!(matches!(
+        conn.take_outcome(PendingOpKey::Request(seek)),
+        Some(OpOutcome::Success { .. })
+    ));
+    let waiter = conn
+        .resubscribe_consumer_after_seek(handle)
+        .expect("post-seek re-subscribe");
+    let _ = conn.poll_transmit();
+    reject(conn, waiter);
+    waiter
+}
+
+/// A consumer re-homed while its seek still awaits the post-seek re-subscribe's
+/// acknowledgement: the take hands that request to the flow-owned path, so the new owner's
+/// `Success` grants the initial flow and leaves no waiter event; a refused transfer gives the
+/// waiter back, so the in-place re-subscribe stays the seek's.
+#[test]
+fn post_seek_subscribe_waiter_hands_off_identically() {
+    let observed = both(|a, b| {
+        let moved = established_consumer(a);
+        let refused = established_consumer(a);
+        handshake(b);
+
+        let waiter = failed_post_seek_consumer(a, moved);
+        let transfer = a
+            .take_consumer_for_rehome(moved, waiter)
+            .expect("the waiter's request is current");
+        let abandoned_on_a = a.abandon_consumer_subscribe_waiter(moved, waiter, Instant::now());
+        let (subscribed, _) = b.adopt_consumer(transfer).expect("adopted");
+        let subscribed = subscribed.expect("re-subscribed at once");
+        let _ = b.poll_transmit();
+        subscribe_success(b, subscribed);
+        let flows_on_b: Vec<u64> = outbound(b)
+            .iter()
+            .filter_map(|cmd| cmd.flow.as_ref().map(|flow| flow.consumer_id))
+            .collect();
+        let waiter_on_b = b.consume_consumer_subscribe_waiter_completion(moved, waiter);
+        let events_on_b = events(b);
+
+        let waiter = failed_post_seek_consumer(a, refused);
+        let transfer = a
+            .take_consumer_for_rehome(refused, waiter)
+            .expect("eligible");
+        b.fail_all_pending("driver exited");
+        let transfer = b.adopt_consumer(transfer).expect_err("driver exited");
+        a.restore_consumer(transfer);
+        let retried = a
+            .retry_consumer_subscribe_if_current(refused, waiter)
+            .expect("in place");
+        let _ = a.poll_transmit();
+        subscribe_success(a, retried);
+        let flows_on_a = outbound(a).iter().filter(|cmd| cmd.flow.is_some()).count();
+        let waiter_on_a = a.consume_consumer_subscribe_waiter_completion(refused, waiter);
+        (
+            abandoned_on_a,
+            flows_on_b,
+            waiter_on_b,
+            events_on_b,
+            flows_on_a,
+            waiter_on_a,
+            moved.0,
+        )
+    });
+    let (abandoned_on_a, flows_on_b, waiter_on_b, events_on_b, flows_on_a, waiter_on_a, moved) =
+        observed;
+    assert!(
+        !abandoned_on_a,
+        "the old connection holds no waiter to abandon"
+    );
+    assert_eq!(
+        flows_on_b,
+        vec![moved],
+        "the new owner grants the initial flow"
+    );
+    assert!(!waiter_on_b);
+    assert!(
+        !events_on_b
+            .iter()
+            .any(|event| event.starts_with("SubscribeAcked")),
+        "no waiter event: {events_on_b:?}"
+    );
+    assert_eq!(flows_on_a, 0, "restored: the seek grants the flow itself");
+    assert!(
+        waiter_on_a,
+        "restored: the seek's waiter sees its acknowledgement"
+    );
+}
+
 /// Superseded, closed and provisional handles stay where they are.
 /// A destination no rebuild would ever open the handle on — one still on its first
 /// handshake, or one the user closed — refuses the transfer, so it goes back to A instead of

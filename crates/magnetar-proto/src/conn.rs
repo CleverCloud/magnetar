@@ -483,6 +483,9 @@ pub struct ConsumerTransfer {
     handle: ConsumerHandle,
     slot: std::sync::Arc<crate::consumer::ConsumerSlot>,
     request: Box<SubscribeRequest>,
+    /// The post-seek subscribe waiter the take handed off to the flow-owned path, kept so a
+    /// refused transfer can give it back on restore.
+    handed_off_waiter: Option<RequestId>,
 }
 
 impl ConsumerTransfer {
@@ -10571,7 +10574,12 @@ impl Connection {
     /// - an awaited seek or last-message-id request fails with `ServiceNotReady` ("consumer
     ///   re-homed to another broker; retry"), and a forgotten seek's request is dropped;
     /// - a seek in flight is rolled back as a rejected seek would be, without delivering what it
-    ///   held: the new owner redelivers everything unacknowledged after the re-subscribe.
+    ///   held: the new owner redelivers everything unacknowledged after the re-subscribe;
+    /// - a post-seek re-subscribe still owned by the seek's waiter is handed to the flow-owned
+    ///   path, as [`Self::abandon_consumer_subscribe_waiter`] does: that waiter waits on this
+    ///   connection and can never see the new owner's `Success`, so the new owner's re-subscribe
+    ///   must release the initial `CommandFlow` itself. [`Self::restore_consumer`] gives the waiter
+    ///   back if the destination refuses the transfer.
     ///
     /// No unsubscribe or close can be in flight for an eligible consumer, because either takes
     /// it out of the open state the predicate requires. A driver retry still queued for the
@@ -10623,16 +10631,25 @@ impl Connection {
             }
         }
         let slot = self.consumers.remove(&handle)?;
-        let restored = {
+        let (restored, handed_off_waiter) = {
             let mut consumer = slot.state.lock();
             consumer.seek_reattach_owed = None;
-            match consumer
+            // Eligibility proved the current request is either the waiter's or flow-owned, and
+            // a waiter-owned request is never completed while it is current.
+            let handed_off_waiter = consumer.subscribe_waiter_id.take();
+            if handed_off_waiter.is_some() {
+                consumer.subscribe_waiter_completed = false;
+                consumer.flow_on_subscribe_ack = true;
+                consumer.flow_on_subscribe_ack_request = consumer.subscribe_waiter_request.take();
+            }
+            let restored = match consumer
                 .pending_seek
                 .map(|seek| consumer.seek_rejected(seek))
             {
                 Some(crate::consumer::SeekRejection::RolledBack { wakers, .. }) => wakers,
                 _ => Vec::new(),
-            }
+            };
+            (restored, handed_off_waiter)
         };
         // The slot lock is released: user wakers run outside it.
         for waker in restored {
@@ -10646,6 +10663,7 @@ impl Connection {
             handle,
             slot,
             request,
+            handed_off_waiter,
         })
     }
 
@@ -10675,6 +10693,7 @@ impl Connection {
             handle,
             slot,
             request,
+            ..
         } = transfer;
         let wakers = slot.state.lock().receive_wakers.drain().collect();
         self.consumers.insert(handle, slot);
@@ -10689,13 +10708,21 @@ impl Connection {
 
     /// Put a consumer [`Self::take_consumer_for_rehome`] removed back on this connection after
     /// the destination refused it (issue #935, ADR-0157). The requests and acknowledgements
-    /// the take settled stay settled.
+    /// the take settled stay settled; a post-seek subscribe waiter the take handed off is
+    /// given back, so the seek still owns the in-place re-subscribe and its acknowledgement.
     pub fn restore_consumer(&mut self, transfer: ConsumerTransfer) {
         let ConsumerTransfer {
             handle,
             slot,
             request,
+            handed_off_waiter,
         } = transfer;
+        if let Some(waiter_id) = handed_off_waiter {
+            let mut consumer = slot.state.lock();
+            consumer.subscribe_waiter_id = Some(waiter_id);
+            consumer.subscribe_waiter_request = consumer.flow_on_subscribe_ack_request.take();
+            consumer.flow_on_subscribe_ack = false;
+        }
         self.consumers.insert(handle, slot);
         self.consumer_subscribe_requests.insert(handle, *request);
     }
@@ -15075,6 +15102,101 @@ mod conn_state_tests {
             "the deferred initial flow follows the re-subscribe's success"
         );
         assert!(drain_outbound_commands(&mut a).is_empty());
+    }
+
+    /// Seek `handle`, let the broker accept it, emit the seek future's post-seek re-subscribe
+    /// and reject that with `ServiceNotReady`, as a bundle moving right after the seek does.
+    /// Returns the waiter's failed request id the driver's retry leg carries.
+    fn rehome_failed_post_seek_consumer(
+        conn: &mut Connection,
+        handle: ConsumerHandle,
+    ) -> RequestId {
+        let seek = conn.seek(handle, SeekTarget::PublishTime(0));
+        feed_subscribe_success(conn, seek.0);
+        assert!(matches!(
+            conn.take_outcome(PendingOpKey::Request(seek)),
+            Some(OpOutcome::Success { .. })
+        ));
+        let waiter = conn
+            .resubscribe_consumer_after_seek(handle)
+            .expect("post-seek re-subscribe");
+        let _ = drain_outbound_commands(conn);
+        feed_reattach_error(conn, waiter, pb::ServerError::ServiceNotReady);
+        assert!(
+            conn.poll_driver_retry().is_some(),
+            "the rejection arms a leg"
+        );
+        waiter
+    }
+
+    /// Issue #935: a post-seek re-subscribe rejected because the bundle moved is still owned
+    /// by the seek's subscribe waiter, which waits on the old connection and never sees the
+    /// new owner's `Success`. The take hands that request to the flow-owned path, so the new
+    /// owner's `Success` releases the initial `CommandFlow` itself; a refused transfer gives the
+    /// waiter back on restore, so the in-place re-subscribe stays the seek's.
+    #[test]
+    fn take_consumer_hands_a_post_seek_subscribe_waiter_to_the_new_owner_flow() {
+        let ids = std::sync::Arc::new(crate::HandleIdAllocator::new());
+        let mut a = rehome_connection(Some(&ids));
+        let mut b = rehome_connection(Some(&ids));
+        let moved = rehome_consumer(&mut a);
+        let refused = rehome_consumer(&mut a);
+        rehome_handshake(&mut b);
+
+        // Adopted: the new owner's success grants the initial flow without any waiter.
+        let waiter = rehome_failed_post_seek_consumer(&mut a, moved);
+        let transfer = a
+            .take_consumer_for_rehome(moved, waiter)
+            .expect("the waiter's request is the current generation");
+        assert!(
+            !a.abandon_consumer_subscribe_waiter(moved, waiter, Instant::now()),
+            "the seek future's drop on the old connection has nothing left to abandon"
+        );
+        let (subscribed, _) = b.adopt_consumer(transfer).expect("adopted");
+        let subscribed = subscribed.expect("a handshaked owner re-subscribes at once");
+        let _ = drain_outbound_commands(&mut b);
+        feed_subscribe_success(&mut b, subscribed.0);
+        assert!(
+            drain_outbound_commands(&mut b).iter().any(|cmd| cmd
+                .flow
+                .as_ref()
+                .is_some_and(|flow| flow.consumer_id == moved.0)),
+            "the new owner's success releases the initial flow"
+        );
+        assert!(!b.consume_consumer_subscribe_waiter_completion(moved, waiter));
+        assert!(
+            !std::iter::from_fn(|| b.poll_event())
+                .any(|event| matches!(event, ConnectionEvent::SubscribeAcked { .. })),
+            "no waiter is left to acknowledge"
+        );
+
+        // Refused: restore gives the waiter back and the in-place re-subscribe stays its own.
+        let waiter = rehome_failed_post_seek_consumer(&mut a, refused);
+        let transfer = a
+            .take_consumer_for_rehome(refused, waiter)
+            .expect("eligible");
+        let mut dead = rehome_connection(None);
+        rehome_handshake(&mut dead);
+        dead.fail_all_pending("driver exited");
+        let transfer = dead
+            .adopt_consumer(transfer)
+            .expect_err("a connection whose driver exited is refused");
+        a.restore_consumer(transfer);
+        let retried = a
+            .retry_consumer_subscribe_if_current(refused, waiter)
+            .expect("the restored consumer re-subscribes in place");
+        let _ = drain_outbound_commands(&mut a);
+        feed_subscribe_success(&mut a, retried.0);
+        assert!(
+            !drain_outbound_commands(&mut a)
+                .iter()
+                .any(|cmd| cmd.flow.is_some()),
+            "the seek future, not the connection, grants the flow"
+        );
+        assert!(
+            a.consume_consumer_subscribe_waiter_completion(refused, waiter),
+            "the seek's waiter sees its acknowledgement"
+        );
     }
 
     /// Issue #935: the typed slot API keeps the cause a runtime needs to map a rejected send.

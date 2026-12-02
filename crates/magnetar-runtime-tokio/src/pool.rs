@@ -41,6 +41,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use magnetar_proto::ConnectionConfig;
+use magnetar_proto::lookup::{BrokerIdentity, RouteTarget};
 use parking_lot::Mutex;
 
 use crate::ConnectionShared;
@@ -97,6 +98,10 @@ pub(crate) struct ConnectionFactory {
     pub(crate) service_url_provider: Option<Arc<dyn magnetar_proto::ServiceUrlProvider>>,
     /// Pluggable DNS resolver (Java `ClientBuilder#dnsResolver`).
     pub(crate) dns_resolver: Option<Arc<dyn DnsResolver>>,
+    /// The owning client's routing, stamped on every connection the pool opens so the retry
+    /// leg of an established handle on it can re-home the handle (issue #935, ADR-0157). Set
+    /// once by [`ProxyConnectionPool::set_routing`].
+    pub(crate) routing: std::sync::OnceLock<std::sync::Weak<crate::client::Routing>>,
 }
 
 impl std::fmt::Debug for ConnectionFactory {
@@ -225,6 +230,11 @@ impl ProxyConnectionPool {
         })
     }
 
+    /// Hand the pool its client's routing, once, before any entry is opened.
+    pub(crate) fn set_routing(&self, routing: std::sync::Weak<crate::client::Routing>) {
+        let _ = self.factory.routing.set(routing);
+    }
+
     pub(crate) fn set_operation_retry_config(&self, config: magnetar_proto::OperationRetryConfig) {
         *self.factory.operation_retry.lock() = config;
     }
@@ -276,6 +286,28 @@ impl ProxyConnectionPool {
         proxy_to_broker_url: Option<String>,
         index: usize,
     ) -> Result<Arc<ConnectionShared>, ClientError> {
+        // Issue #935 (ADR-0157): the entry is named by the route that asked for it, exactly as
+        // `magnetar_proto::lookup::target_identity` names a lookup answer — a proxied entry is
+        // its backend broker even when it dials the bootstrap address with the bootstrap's own
+        // `proxy_to_broker_url`.
+        let route = match proxy_to_broker_url.as_deref() {
+            Some(broker_url) => RouteTarget::Proxy(broker_url),
+            None => RouteTarget::Direct(Some((&physical.host, physical.port))),
+        };
+        let identity = self.route_identity(route);
+        self.get_or_open_as(logical, physical, proxy_to_broker_url, identity, index)
+            .await
+    }
+
+    /// [`Self::get_or_open`] for an entry whose [`BrokerIdentity`] the caller already knows.
+    async fn get_or_open_as(
+        &self,
+        logical: &str,
+        physical: &ParsedUrl,
+        proxy_to_broker_url: Option<String>,
+        identity: Option<BrokerIdentity>,
+        index: usize,
+    ) -> Result<Arc<ConnectionShared>, ClientError> {
         let key: PoolKey = (
             logical.to_owned(),
             format!("{}:{}", physical.host, physical.port),
@@ -296,7 +328,9 @@ impl ProxyConnectionPool {
         // Slow path — dial, handshake, register. `Transport::connect_with_resolver`
         // and the supervisor's handshake-wait both `.await`, so we MUST NOT
         // hold the entries-lock across them.
-        let entry = self.build_entry(physical, proxy_to_broker_url).await?;
+        let entry = self
+            .build_entry(physical, proxy_to_broker_url, identity)
+            .await?;
 
         // Race resolution: another caller may have populated the key while we
         // were dialling. A live winner stays; we drop ours. A dead entry (its driver
@@ -357,13 +391,25 @@ impl ProxyConnectionPool {
         let physical = self.factory.url.clone();
         let authority = format!("{}:{}", physical.host, physical.port);
         let proxy = self.factory.bootstrap_config.proxy_to_broker_url.clone();
-        self.get_or_open(&authority, &physical, proxy, index).await
+        // A replica of the bootstrap connection reaches the bootstrap broker, whatever
+        // `proxy_to_broker_url` the bootstrap carries (issue #935, ADR-0157).
+        let identity =
+            self.route_identity(RouteTarget::Direct(Some((&physical.host, physical.port))));
+        self.get_or_open_as(&authority, &physical, proxy, identity, index)
+            .await
+    }
+
+    /// The [`BrokerIdentity`] of the connection `route` names, through the one rule
+    /// [`magnetar_proto::lookup::target_identity`] that owner resolution also applies.
+    fn route_identity(&self, route: RouteTarget<'_>) -> Option<BrokerIdentity> {
+        magnetar_proto::lookup::target_identity(route, self.factory.url.socket_addr(), None, true)
     }
 
     async fn build_entry(
         &self,
         physical: &ParsedUrl,
         proxy_to_broker_url: Option<String>,
+        identity: Option<BrokerIdentity>,
     ) -> Result<Arc<Entry>, ClientError> {
         // Per-entry ConnectionConfig: clone the bootstrap, override
         // `proxy_to_broker_url` according to the routing shape:
@@ -405,6 +451,14 @@ impl ProxyConnectionPool {
             .inner
             .lock()
             .set_handle_id_allocator(self.factory.handle_ids.clone());
+        // Issue #935 (ADR-0157): the broker this entry reaches, and the routing its handles'
+        // retry legs resolve owners through.
+        if let Some(identity) = identity {
+            let _ = shared.broker_identity.set(identity);
+        }
+        if let Some(routing) = self.factory.routing.get() {
+            let _ = shared.routing.set(routing.clone());
+        }
 
         // Kick off the CONNECT frame before the driver starts reading, so the
         // driver's first poll has something to flush.
@@ -418,7 +472,7 @@ impl ProxyConnectionPool {
         // lookup resolved — re-dials that broker on a drop, so its supervisor must not consult
         // the provider: the redial would land on the service URL while the pool still files the
         // entry under its own broker (ADR-0039, DIRECT amendment). This is the complement of the
-        // bootstrap-equality bypass of `Client::resolve_direct_broker`, which sends a lookup that
+        // bootstrap-equality bypass of `Routing::resolve_direct_broker`, which sends a lookup that
         // resolves to the service address to the bootstrap instead of to a DIRECT entry.
         let dials_service_url =
             physical.host == self.factory.url.host && physical.port == self.factory.url.port;
@@ -518,8 +572,8 @@ impl ProxyConnectionPool {
     }
 
     /// Scheme of the bootstrap dial address — used by
-    /// [`crate::Client::lookup_topic_with_operation_deadline`] to pick between `broker_service_url`
-    /// and `broker_service_url_tls` returned by the proxy.
+    /// [`crate::client::Routing::lookup_topic_with_operation_deadline`] to pick between
+    /// `broker_service_url` and `broker_service_url_tls` returned by the proxy.
     #[must_use]
     pub(crate) fn bootstrap_scheme(&self) -> Scheme {
         self.factory.url.scheme
@@ -528,8 +582,8 @@ impl ProxyConnectionPool {
     /// Clone the bootstrap [`ParsedUrl`] — used by the [`crate::Client`]:
     /// * **proxy path** — fed verbatim into [`Self::get_or_open`] as the physical dial target
     ///   (every proxy pool entry dials the same proxy address).
-    /// * **direct multi-broker path** — used by [`crate::Client::resolve_direct_broker`] to bypass
-    ///   the pool when the resolved broker URL matches the bootstrap `host:port`.
+    /// * **direct multi-broker path** — used by [`crate::client::Routing::resolve_direct_broker`]
+    ///   to bypass the pool when the resolved broker URL matches the bootstrap `host:port`.
     #[must_use]
     pub(crate) fn bootstrap_url(&self) -> ParsedUrl {
         self.factory.url.clone()
@@ -578,6 +632,7 @@ mod tests {
             auth_provider: None,
             service_url_provider: None,
             dns_resolver: None,
+            routing: std::sync::OnceLock::new(),
         }
     }
 
