@@ -14724,7 +14724,10 @@ mod conn_state_tests {
             vec![snapshotted.0, staged.0],
             "snapshots first, then the staged send, with their original sequence ids"
         );
-        assert!(drain_outbound_commands(&mut a).is_empty());
+        assert_eq!(
+            drain_outbound_commands(&mut a),
+            Vec::<pb::BaseCommand>::new()
+        );
         assert_eq!(
             b.producer(handle).expect("slot").handle_state(),
             crate::HandleState::Ready
@@ -14912,7 +14915,10 @@ mod conn_state_tests {
         let (subscribed, wakers) = b.adopt_consumer(transfer).expect("adopted");
         assert!(subscribed.is_none());
         assert_eq!(wakers.len(), 1, "the parked receive waker is handed back");
-        assert!(drain_outbound_commands(&mut b).is_empty());
+        assert_eq!(
+            drain_outbound_commands(&mut b),
+            Vec::<pb::BaseCommand>::new()
+        );
 
         b.reset();
         rehome_handshake(&mut b);
@@ -14960,7 +14966,10 @@ mod conn_state_tests {
             .expect("eligible");
         let (subscribed, _) = b.adopt_consumer(transfer).expect("adopted");
         assert!(subscribed.is_none(), "the owed rebuild subscribes it");
-        assert!(drain_outbound_commands(&mut b).is_empty());
+        assert_eq!(
+            drain_outbound_commands(&mut b),
+            Vec::<pb::BaseCommand>::new()
+        );
 
         assert_eq!(b.rebuild_producers().len(), 1);
         assert_eq!(b.rebuild_consumers().len(), 1);
@@ -15101,7 +15110,10 @@ mod conn_state_tests {
                 .is_some_and(|flow| flow.consumer_id == handle.0)),
             "the deferred initial flow follows the re-subscribe's success"
         );
-        assert!(drain_outbound_commands(&mut a).is_empty());
+        assert_eq!(
+            drain_outbound_commands(&mut a),
+            Vec::<pb::BaseCommand>::new()
+        );
     }
 
     /// Seek `handle`, let the broker accept it, emit the seek future's post-seek re-subscribe

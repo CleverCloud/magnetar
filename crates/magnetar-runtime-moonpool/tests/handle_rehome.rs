@@ -129,9 +129,21 @@ impl World {
     }
 
     fn take_owner_reject(&self) -> bool {
-        self.owner_rejects
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
+        // A compare-exchange loop rather than `fetch_update`, which newer toolchains
+        // deprecate in favour of `try_update` (not available at the 1.95 MSRV).
+        let mut remaining = self.owner_rejects.load(Ordering::SeqCst);
+        while remaining > 0 {
+            match self.owner_rejects.compare_exchange(
+                remaining,
+                remaining - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(current) => remaining = current,
+            }
+        }
+        false
     }
 }
 
@@ -914,7 +926,7 @@ async fn consumer_rehomes_and_keeps_its_receive_queue() {
             .expect("ack did not time out")
             .expect("ack answered by the new owner");
         assert_eq!(world.seen(B, "ack").len(), 1);
-        assert!(world.seen(A, "ack").is_empty());
+        assert_eq!(world.seen(A, "ack"), Vec::<Seen>::new());
         assert_eq!(world.seen(B, "subscribe")[0].id, id);
         client.close().await;
     })
@@ -1098,7 +1110,7 @@ async fn close_during_rehome_resolves_without_leak_or_hang() {
             .expect("close did not time out")
             .expect("close answered by B");
         assert_eq!(world.seen(B, "close-producer").len(), 1);
-        assert!(world.seen(A, "close-producer").is_empty());
+        assert_eq!(world.seen(A, "close-producer"), Vec::<Seen>::new());
         let outcome = tokio::time::timeout(HANG_GUARD, pending)
             .await
             .expect("the pending send resolves");
