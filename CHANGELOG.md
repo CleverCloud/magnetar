@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-02
+
 ### Upgrading from 2.1
 
 - `ClientError` of `magnetar-runtime-tokio` and of `magnetar-runtime-moonpool`, and the façade's `PulsarError`, gain a `Terminated(TerminalFailure)` variant.
@@ -1525,7 +1527,8 @@ See the [parity matrix](README.md#java-client-parity-matrix) for the per-feature
 - Exposed `tls_allow_insecure_connection` and `tls_hostname_verification_enable` for Java parity, and cleared cargo-audit advisories (`time` 0.3.45 CVE, `rustls-pemfile` unmaintained).
   (2a9fafb, abc7aad)
 
-[Unreleased]: https://github.com/CleverCloud/magnetar/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/CleverCloud/magnetar/compare/v2.2.0...HEAD
+[2.2.0]: https://github.com/CleverCloud/magnetar/releases/tag/v2.2.0
 [2.1.0]: https://github.com/CleverCloud/magnetar/releases/tag/v2.1.0
 [2.0.0]: https://github.com/CleverCloud/magnetar/releases/tag/v2.0.0
 [1.8.0]: https://github.com/CleverCloud/magnetar/releases/tag/v1.8.0
