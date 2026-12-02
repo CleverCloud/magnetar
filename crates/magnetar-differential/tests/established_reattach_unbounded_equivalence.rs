@@ -608,7 +608,8 @@ fn leg_lookup_failures_feed_the_policy_point_identically() {
     assert_eq!(observed.3, HandleState::Terminated(failure));
 }
 
-/// The typed producer slot API: oversized and closed sends keep their cause.
+/// The typed producer slot API: oversized and closed sends keep their cause, while the untyped
+/// one still folds every rejection into its single `InvariantViolation`.
 #[test]
 fn typed_slot_send_errors_and_states_identically() {
     let observed = both(|conn| {
@@ -636,6 +637,21 @@ fn typed_slot_send_errors_and_states_identically() {
                 Instant::now(),
             )
             .map_err(|err| matches!(err, ProducerError::Closed));
+        // The untyped slot API keeps its pre-#935 contract: any rejection is the one
+        // `InvariantViolation`, whatever its typed cause.
+        let untyped = slot
+            .queue_send_reserved(
+                outgoing(b"y"),
+                MemoryReservation::default(),
+                0,
+                Instant::now(),
+            )
+            .map_err(|err| {
+                matches!(
+                    err,
+                    magnetar_proto::ProtocolError::InvariantViolation("producer rejected send")
+                )
+            });
         let consumer =
             established_consumer_on(conn, "persistent://public/default/typed-slot-935-c");
         let slot_c = conn.consumer(consumer).expect("slot").clone();
@@ -643,6 +659,7 @@ fn typed_slot_send_errors_and_states_identically() {
         (
             too_large,
             closed,
+            untyped,
             slot.handle_state(),
             slot_c.handle_state(),
             slot_c.terminal_failure(),
@@ -650,9 +667,10 @@ fn typed_slot_send_errors_and_states_identically() {
     });
     assert_eq!(observed.0, Err(true));
     assert_eq!(observed.1, Err(true));
-    assert_eq!(observed.2, HandleState::Closed);
+    assert_eq!(observed.2, Err(true));
     assert_eq!(observed.3, HandleState::Closed);
-    assert_eq!(observed.4, None);
+    assert_eq!(observed.4, HandleState::Closed);
+    assert_eq!(observed.5, None);
 }
 
 /// `established_consumer` on an already-handshaken connection.

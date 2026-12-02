@@ -2346,6 +2346,35 @@ mod tests {
     use crate::ConnectionShared;
     use crate::producer::Producer;
 
+    /// A retry leg whose request stopped being current by the time it re-issues (issue #935,
+    /// ADR-0157) emits no `CommandProducer` / `CommandSubscribe` and leaves no driver wake-up
+    /// behind. 1:1 with the moonpool engine's twin.
+    #[test]
+    fn stale_reissue_in_place_emits_nothing_and_leaves_the_driver_idle() {
+        let shared = ConnectionShared::new(ConnectionConfig::default());
+        super::reissue_in_place(
+            &shared,
+            RetryRequest::Producer(
+                magnetar_proto::ProducerHandle(7),
+                magnetar_proto::RequestId(9),
+            ),
+        );
+        super::reissue_in_place(
+            &shared,
+            RetryRequest::Consumer(
+                magnetar_proto::ConsumerHandle(7),
+                magnetar_proto::RequestId(9),
+            ),
+        );
+        assert!(shared.inner.lock().poll_transmit().is_empty());
+        let mut wake = std::pin::pin!(shared.driver_waker.notified());
+        let mut cx = std::task::Context::from_waker(Waker::noop());
+        assert!(
+            wake.as_mut().poll(&mut cx).is_pending(),
+            "a stale re-issue must not wake the driver"
+        );
+    }
+
     #[test]
     fn permanent_reattachment_errors_wake_established_operation_waiters() {
         struct CountingWake(AtomicUsize);
@@ -3843,12 +3872,20 @@ mod tests {
             ),
             super::LegStep::Abort
         ));
-        for request in [producer_request, consumer_request] {
-            assert!(matches!(
-                super::relocate_handle(&a, &b, request, &routing, "topic"),
-                super::LegStep::Reissue
-            ));
-        }
+        // Refused under a subscriber that enables every event and discards the output, so the
+        // refusal warning's fields are evaluated as in a deployment that records them.
+        let log_every_event = tracing_subscriber::fmt()
+            .with_max_level(tracing_subscriber::filter::LevelFilter::TRACE)
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::with_default(log_every_event, || {
+            for request in [producer_request, consumer_request] {
+                assert!(matches!(
+                    super::relocate_handle(&a, &b, request, &routing, "topic"),
+                    super::LegStep::Reissue
+                ));
+            }
+        });
 
         assert!(b.inner.lock().producer(producer).is_none());
         assert!(b.inner.lock().consumer(consumer).is_none());

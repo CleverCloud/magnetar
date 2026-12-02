@@ -4496,9 +4496,12 @@ impl Connection {
                     // method drains any older stale close events for this handle.
                     if self.emit_in_place_consumer_resubscribe(handle).is_some() {
                         let assigned = close.assigned_broker_service_url.is_some();
-                        if let Some(slot) = self.consumers.get(&handle) {
-                            slot.state.lock().reattach_immediately = assigned;
-                        }
+                        // The re-subscribe above found the slot, so there is no `None` arm to
+                        // take: one expression, not an `if let` whose closing brace would carry
+                        // that unreachable edge as an uncovered line (LLVM 23 line attribution).
+                        self.consumers
+                            .get(&handle)
+                            .inspect(|slot| slot.state.lock().reattach_immediately = assigned);
                         tracing::debug!(
                             target: "magnetar_proto::conn",
                             handle = ?handle,

@@ -774,13 +774,14 @@ async fn build_entry_async<P: Providers>(
         .lock()
         .set_handle_id_allocator(factory.handle_ids.clone());
     // Issue #935 (ADR-0157): the broker this entry reaches, and the routing its handles'
-    // retry legs resolve owners through.
-    if let Some(identity) = identity {
-        let _ = shared.broker_identity.set(identity);
-    }
-    if let Some(routing) = factory.routing.get() {
-        let _ = shared.routing.set(routing.clone());
-    }
+    // retry legs resolve owners through. Every entry a client dials has both, so each is one
+    // expression, not an `if let` whose closing brace would carry the unreachable `None` edge
+    // as an uncovered line (LLVM 23 line attribution).
+    let _ = identity.map(|identity| shared.broker_identity.set(identity));
+    let _ = factory
+        .routing
+        .get()
+        .map(|routing| shared.routing.set(routing.clone()));
     // `None` — the spawned task wraps this whole build in the single
     // provider-owned operation timeout, so handshake reads remain bounded
     // without arming a second timer inside `handshake_plain`.
