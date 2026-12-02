@@ -1791,6 +1791,9 @@ impl<P: Providers> Consumer<P> {
                     }
                 }
                 let initial_flow_permits = receiver_queue_size as u64;
+                // Bound outside the macro: a `tracing` field expression only runs when a
+                // subscriber enables the level, and the sim-coverage gate runs with none.
+                let redeliver_unacked_all = resubscribed && !rehomed;
                 tracing::info!(
                     topic = %self.slot.identity.topic,
                     subscription = %self.slot.identity.subscription,
@@ -1799,7 +1802,7 @@ impl<P: Providers> Consumer<P> {
                     timestamp = seek_timestamp,
                     resubscribe = resubscribed,
                     initial_flow_permits,
-                    redeliver_unacked_all = resubscribed && !rehomed,
+                    redeliver_unacked_all,
                     rehomed,
                     "consumer seek completed"
                 );
