@@ -928,6 +928,8 @@ const MULTI_SOLO: &str = "persistent://public/default/typed-935-multi-solo";
 const PATTERN_A: &str = "persistent://public/default/typed-935-pattern-a";
 const PATTERN_B: &str = "persistent://public/default/typed-935-pattern-b";
 const PATTERN_SOLO: &str = "persistent://public/default/typed-935-pattern-solo";
+const READER: &str = "persistent://public/default/typed-935-reader";
+const TIMED_READER: &str = "persistent://public/default/typed-935-timed-reader";
 
 async fn facade_broker() -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1095,6 +1097,11 @@ macro_rules! facade_scenario {
             .expect("lone pattern subscribe");
         fail_consumer_on_topic(&mut shared.inner.lock(), PATTERN_SOLO, deleted());
         out.push(facade_kind(&lone_pattern.receive().await));
+
+        // A reader whose consumer the broker terminally failed reads the typed failure.
+        let reader = client.reader(READER).create().await.expect("reader");
+        fail_consumer_on_topic(&mut shared.inner.lock(), READER, deleted());
+        out.push(facade_kind(&reader.read_next().await));
         (client, out)
     }};
 }
@@ -1186,6 +1193,18 @@ async fn tokio_facade() -> (Vec<String>, Vec<String>) {
         .lock()
         .fail_consumer_with_terminal_failure(typed_consumer.inner().handle(), deleted());
     extra.push(facade_kind(&typed_consumer.receive().await));
+    // The tokio-only bounded reader read lifts the engine error the same way.
+    let timed_reader = client
+        .reader(TIMED_READER)
+        .create()
+        .await
+        .expect("timed reader");
+    fail_consumer_on_topic(&mut shared.inner.lock(), TIMED_READER, deleted());
+    extra.push(facade_kind(
+        &timed_reader
+            .read_next_with_timeout(Duration::from_secs(30))
+            .await,
+    ));
     client.close().await;
     (common, extra)
 }
@@ -1213,8 +1232,8 @@ async fn moonpool_facade() -> Vec<String> {
 }
 
 /// The façade lifts a broker-terminal producer or consumer into `PulsarError::Terminated` on
-/// every send and receive path (wrapper consumers included), keeps an unrelated rejection
-/// stringified, reports per-child states, applies the established re-attach limit on both
+/// every send and receive path (wrapper consumers and readers included), keeps an unrelated
+/// rejection stringified, reports per-child states, applies the established re-attach limit on both
 /// engines, and the provided trait methods derive the same states on both engines.
 #[tokio::test(flavor = "current_thread")]
 async fn facade_surfaces_the_same_typed_terminal_failure() {
@@ -1252,6 +1271,7 @@ async fn facade_surfaces_the_same_typed_terminal_failure() {
             "[\"terminated:TopicNotFound\", \"terminated:TopicNotFound\"]".to_owned(),
             "terminated:TopicNotFound".to_owned(),
             "terminated:TopicNotFound".to_owned(),
+            "terminated:TopicNotFound".to_owned(),
             "limit Some(4)".to_owned(),
         ]
     );
@@ -1261,6 +1281,7 @@ async fn facade_surfaces_the_same_typed_terminal_failure() {
             "terminated:ProducerFenced".to_owned(),
             "client:connection is closed".to_owned(),
             "terminated:TopicTerminated".to_owned(),
+            "terminated:TopicNotFound".to_owned(),
             "terminated:TopicNotFound".to_owned(),
             "terminated:TopicNotFound".to_owned(),
         ]

@@ -329,7 +329,10 @@ impl<P: crate::ProducerApi> PartitionedProducer<P> {
             .map_err(|err| crate::engine::producer_send_error(producer, &err))
     }
 
-    /// `true` once the broker terminally failed any partition's producer (issue #935).
+    /// `true` once any partition's producer can never send again (issue #935): the broker
+    /// terminally failed it, or its connection is gone for good with no driver left to
+    /// reconnect it. Only the first case has a [`Self::terminal_failure`]; in the second
+    /// that is `None` and sends fail with `PeerClosed`. See [`crate::ProducerApi::is_terminal`].
     #[must_use]
     pub fn is_terminal(&self) -> bool {
         self.partitions.iter().any(crate::ProducerApi::is_terminal)

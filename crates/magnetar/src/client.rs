@@ -1258,12 +1258,17 @@ impl<C: crate::ConsumerApi> Reader<C> {
     /// [`Self::has_message_available`] call asks the broker the right question.
     ///
     /// # Errors
-    /// - [`PulsarError::Other`] (with the runtime's error stringified) on broker rejection or wire
-    ///   failure.
+    /// - [`PulsarError::Terminated`] when the broker terminally failed the reader's consumer (issue
+    ///   #935): its topic was deleted or terminated, or the opt-in `established_reattach_limit` was
+    ///   exhausted.
+    /// - [`PulsarError::Other`] (with the runtime's error stringified) on any other broker
+    ///   rejection or wire failure.
     pub async fn read_next(&self) -> Result<IncomingMessage, PulsarError> {
         let msg = crate::ConsumerApi::receive(&self.consumer)
             .await
-            .map_err(|err| PulsarError::Other(format!("read_next: {err}")))?;
+            .map_err(|err| {
+                crate::engine::consumer_receive_error(&self.consumer, format!("read_next: {err}"))
+            })?;
         *self.last_received.lock() = Some(msg.message_id);
         Ok(IncomingMessage::from(msg))
     }
@@ -1407,7 +1412,7 @@ impl Reader<magnetar_runtime_tokio::Consumer> {
                 *self.last_received.lock() = Some(msg.message_id);
                 Ok(Some(msg))
             }
-            Ok(Err(err)) => Err(PulsarError::Client(err)),
+            Ok(Err(err)) => Err(PulsarError::from_client(err)),
             Err(_) => Ok(None),
         }
     }
