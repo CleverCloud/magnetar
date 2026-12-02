@@ -1,6 +1,6 @@
 # ADR-0080 — Configurable broker-operation retry policy
 
-- **Status**: Accepted (amended by [ADR-0100](0100-close-cancelled-producer-open-before-retry.md), producer-open cancellation portion, and by [ADR-0129](0129-bound-and-fast-fail-pip-31-transaction-requests.md), operation-deadline scope)
+- **Status**: Accepted (amended by [ADR-0100](0100-close-cancelled-producer-open-before-retry.md), producer-open cancellation portion, by [ADR-0129](0129-bound-and-fast-fail-pip-31-transaction-requests.md), operation-deadline scope, and by [ADR-0157](0157-reattach-established-handles-until-closed-and-rehome-on-ownership-move.md), established reattachment portion)
 - **Date**: 2026-07-16
 - **Decider**: Florentin Dubois
 - **Tags**: resilience, retry, timeout, runtime, sans-io
@@ -14,6 +14,12 @@
 > **Amendment (2026-11-19, [ADR-0129](0129-bound-and-fast-fail-pip-31-transaction-requests.md)).** The operation deadline listed in § One operation context per public setup operation also bounds the PIP-31 transaction requests: `new_txn` (its coordinator bootstrap included, under one timer), `add_partition_to_txn`, `add_subscription_to_txn` and `end_txn` race their reply against `operation_timer()` and fail with the engine's operation-deadline error.
 > The expired `TcClientConnect`, `NewTxn`, `AddPartitionToTxn` and `AddSubscriptionToTxn` requests are cancelled, and a late broker reply to them is ignored; an expired `end_txn` keeps its canonical request so that a retry resumes it.
 > Everything else in this ADR stays in force.
+
+> **Amendment (2026-12-02, [ADR-0157](0157-reattach-established-handles-until-closed-and-rehome-on-ownership-move.md)).** § Split provisional setup from established reattachment no longer bounds an established handle by `max_retries`.
+> After the first attachment, every re-attach failure goes through one policy point that retries everything outside the Java terminal set, unless the opt-in `established_reattach_limit` is exhausted.
+> The established leg is no longer connection-local: it resolves the owner through the client's authoritative lookup with redirect chase, and re-homes the handle when the owner is another broker.
+> Its delay is `delay_for_reattach`, seeded per handle and capped at `max_backoff`.
+> `max_retries` keeps bounding first creates and subscribes, lookups, partition metadata and scalable segment children, which keep this ADR's established leg exactly.
 
 ## Context
 

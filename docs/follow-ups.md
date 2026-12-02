@@ -26,7 +26,7 @@ Status tags: ⚡ ready to dispatch · 🔗 blocked on external dep · ⏳ blocke
 | 16  | [The batched `deliver` loop counts dead-lettered members as delivered](#16-the-batched-deliver-loop-counts-dead-lettered-members-as-delivered)                         | 🟡 deferred              |
 | 17  | [The PIP-33 marker branch returns before `maybe_flow`](#17-the-pip-33-marker-branch-returns-before-maybe_flow)                                                         | 🟡 deferred              |
 | 18  | [`dead_letter_pending` is unbounded and never auto-drained](#18-dead_letter_pending-is-unbounded-and-never-auto-drained)                                               | 🧠 needs design decision |
-| 19  | [Re-home an established producer or consumer to another broker connection](#19-re-home-an-established-producer-or-consumer-to-another-broker-connection)               | 🧠 needs design decision |
+| 19  | [Re-home on PIP-188 `TopicMigrated` without a supervised reconnect](#19-re-home-on-pip-188-topicmigrated-without-a-supervised-reconnect)                               | 🧠 needs design decision |
 | 20  | [No deadline on a pending `Subscribe` request](#20-no-deadline-on-a-pending-subscribe-request)                                                                         | ⚡ ready to dispatch     |
 | 21  | [Optional partitioned-router readiness skip](#21-optional-partitioned-router-readiness-skip)                                                                           | 🧠 needs design decision |
 | 22  | [Memory reservations of publishes the broker will never answer](#22-memory-reservations-of-publishes-the-broker-will-never-answer)                                     | 🟡 deferred              |
@@ -39,6 +39,8 @@ Status tags: ⚡ ready to dispatch · 🔗 blocked on external dep · ⏳ blocke
 | 29  | [Intermittent high ACK/NACK reconnect test](#29-intermittent-high-ack-nack-reconnect-test)                                                                             | 🔬 needs reproduction    |
 | 31  | [A reconnect does not reconcile what changed while a topic-list watcher was down](#31-a-reconnect-does-not-reconcile-what-changed-while-a-topic-list-watcher-was-down) | 🧠 needs design decision |
 | 32  | [A parked `flush` is not woken by the send-timeout sweep](#32-a-parked-flush-is-not-woken-by-the-send-timeout-sweep)                                                   | ⚡ ready to dispatch     |
+| 33  | [Grouped acks and flow credit while a consumer is detached](#33-grouped-acks-and-flow-credit-while-a-consumer-is-detached)                                             | 🧠 needs design decision |
+| 34  | [A stale registration on the old broker after an open-timeout re-home](#34-a-stale-registration-on-the-old-broker-after-an-open-timeout-re-home)                       | 🔬 needs reproduction    |
 
 ---
 
@@ -76,19 +78,14 @@ With the refund in place a poison-heavy topic keeps dispatching and the buffer g
 The options are not equivalent — cap and drop (loses messages the application asked to see), cap and stop refunding (reintroduces the wedge deliberately, with a documented contract), or auto-republish when a producer is configured (changes what `dead_letter_policy` means).
 There is a residual bound today regardless: a dead-lettered unit stays unacked at the broker until `republish_dead_letters` acks it, so an application that never drains eventually stops at `maxUnackedMessagesPerConsumer`.
 
-## 19. Re-home an established producer or consumer to another broker connection
+## 19. Re-home on PIP-188 `TopicMigrated` without a supervised reconnect
 
-**Gap.** [ADR-0106](../specs/adr/0106-reattach-broker-closed-producer-in-place.md) re-attaches a broker-closed producer on the connection it is already pinned to, and issue #307 does the same for a consumer.
-Neither can follow the bundle to a different broker.
-When the `CommandCloseProducer` / `CommandCloseConsumer` carries an `assigned_broker_service_url` naming another broker, or when the retry leg's lookup answers `Redirected`, the in-place re-attach fails: `lookup_then` terminalizes the handle and the application must re-create it.
-Java re-homes instead — `ConnectionHandler.grabCnx(hostUrl)` dials the assigned host, or performs a fresh lookup and takes whatever connection it resolves to.
+**Gap.** [ADR-0157](../specs/adr/0157-reattach-established-handles-until-closed-and-rehome-on-ownership-move.md) re-homes an established producer or consumer to the owning broker when a re-attach is refused: the retry leg runs an authoritative lookup with redirect chase and moves the handle to that broker's connection.
+A PIP-188 `TopicMigrated` still takes the older path: the driver ends the session and the supervisor reconnects, `rebuild_producers` / `rebuild_consumers` re-attach every handle on the redialed socket, and only a refusal there reaches the retry leg and its re-home.
+Java instead re-homes the migrated handles straight to the new cluster's broker and leaves the other handles of the connection alone.
 
-**Why it stays open.** No proto or pool primitive exists for it.
-A `Producer` / `Consumer` holds one `Arc<ConnectionShared>` for its lifetime (the engines' `open_producer` / `subscribe` capture it at creation), so re-homing means moving a live handle between two `Connection` state machines — including its pending publishes, its permit mirrors and its registered wakers.
-That is an architectural decision with its own ADR, not an amendment to ADR-0106.
-The current behaviour is a bounded terminal error rather than a silent hang, which is the part that mattered for issue #451.
-
-The consumer arm's own `assigned_broker_service_url = Some(url)` branch belongs to the same decision: it still diverts to the supervised reconnect, and ADR-0106 deliberately did not transfer the producer-side argument to it without separate evidence.
+**Why it stays open.** ADR-0157 deliberately does not claim the migration path: the degraded route above has no dedicated test, a migration crosses clusters (the lookup and the allow-list then answer for another cluster), and dropping the whole connection detaches handles the migration did not concern.
+Closing it means turning `TopicMigrated` into a per-handle re-home through the ADR-0157 move, with the ADR-0024 five layers.
 
 ## 20. No deadline on a pending `Subscribe` request
 
@@ -99,6 +96,8 @@ A `CommandSubscribe` the broker never answers still leaves the consumer with its
 Its shape is not a copy either: a subscribe carries `flow_on_subscribe_ack` / `flow_on_subscribe_ack_request` alongside the waiter request, and the terminal disposition goes through `fail_consumer_subscribe_with_broker_error` and the `terminal_failure` marker rather than a slot removal, so the "which request is current" predicate and the expiry's effect both need deciding on their own.
 Java covers both with `operationTimeout` applied to every pending request.
 ADR-0125's `pending_producer_open_deadline` / `expire_pending_producer_open` pair is the template: one predicate shared by `poll_timeout` and `handle_timeout`, and an expiry that feeds the ADR-0080 legs the `CommandError` arm already owns.
+Since [ADR-0157](../specs/adr/0157-reattach-established-handles-until-closed-and-rehome-on-ownership-move.md) an established consumer re-attaches until closed, so a lost resubscribe reply is no longer cut short by the retry budget either: the consumer waits for a transport reset, which makes this gap more visible than before.
+The expiry would now feed the ADR-0157 policy point, as ADR-0125's producer expiry does.
 
 ## 22. Memory reservations of publishes the broker will never answer
 
@@ -181,6 +180,25 @@ Since [ADR-0137](../specs/adr/0137-count-the-reset-snapshot-in-producer-flush-an
 This is read from the two timer arms; no test exercises it.
 
 **Why it stays open.** The fix is one `driver_waker.notify_waiters()` in each timer arm, and it needs the ADR-0024 layers: a test that holds a send unacknowledged past `send_timeout` with a `flush` parked on it, on both engines.
+
+## 33. Grouped acks and flow credit while a consumer is detached
+
+**Gap.** A consumer detached by an unload or a refused resubscribe keeps its grouped-ack tracker and its flow bookkeeping running.
+A grouped-ack flush or a `CommandFlow` written while the consumer has no broker registration is lost: the acknowledged messages are redelivered after the re-attach, and the flow credit is wasted.
+[ADR-0157](../specs/adr/0157-reattach-established-handles-until-closed-and-rehome-on-ownership-move.md) makes the detach window longer by default (an established consumer re-attaches until closed) and shorter on an ownership move (it re-homes instead of retrying the old broker).
+
+**Why it stays open.** Holding both while detached changes the `poll_timeout` / timer contract: a tracker deadline the driver skips would make `poll_timeout` return an elapsed instant forever and spin the driver loop.
+The duplicates stay within at-least-once delivery.
+It needs its own design (what to hold, how the deadline is re-armed on re-attach) and the ADR-0024 five layers.
+
+## 34. A stale registration on the old broker after an open-timeout re-home
+
+**Gap.** When a re-attach `CommandProducer` goes unanswered, ADR-0125's deadline expires it and the [ADR-0157](../specs/adr/0157-reattach-established-handles-until-closed-and-rehome-on-ownership-move.md) leg may then re-home the producer to another broker.
+The old broker may still process the expired open late and register the producer, and nothing closes that registration: the client has already moved the handle and ignores the late reply.
+The registration holds the producer name on the old broker until that broker drops the connection or unloads the topic again.
+
+**Why it stays open.** It needs the old broker to process an open it never answered in time and to keep serving the topic, which a single-broker fixture cannot produce, and it has no reproduction yet.
+The fix shape is the one [ADR-0100](../specs/adr/0100-close-cancelled-producer-open-before-retry.md) gave a cancelled first open: a best-effort `CommandCloseProducer` on the old connection for the expired request's producer id.
 
 ## Notes on this file
 
