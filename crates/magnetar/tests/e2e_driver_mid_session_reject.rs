@@ -40,6 +40,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::container::Container;
+use common::open_reject_gate::{OpenRejectPredicate, spawn_open_reject_gate};
+use magnetar::proto::pb;
 use magnetar::proto::pb::command_subscribe::{InitialPosition, SubType};
 use magnetar::{OperationRetryConfig, OutgoingMessage, PulsarClient, SupervisorConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -252,144 +254,38 @@ async fn e2e_client_survives_malformed_mid_session_frame() -> Result<(), Box<dyn
     Ok(())
 }
 
-/// Frame-aware gate for the issue #302 give-up e2e: splice client↔broker, but
-/// intercept every `CommandProducer` flowing client→broker. Instead of
-/// forwarding the open, forge a transient `ServiceNotReady` `CommandError`
-/// (correlated with the open's `request_id`) straight back to the client — the
-/// "bundle not served, please redo the lookup" disposition. The real broker
-/// never sees the open, so the bundle is never served and the client's bounded
-/// transient-retry loop spins until its configured retry count is exhausted
-/// and the open is terminalized.
+/// Frame-aware gate for the issue #302 give-up and issue #343 first-open e2e: the shared
+/// [`spawn_open_reject_gate`] with a predicate over `CommandProducer` only.
 ///
-/// The client writer is shared behind an `Arc<Mutex<...>>` so BOTH directions
-/// can write to the client: the broker→client copy forwards real broker frames,
-/// and the client→broker parser forges the transient error directly to the
-/// client for each open it swallows.
-async fn splice_with_producer_open_poison(
-    inbound: TcpStream,
-    outbound: TcpStream,
-    reject_all: bool,
-    rejected_once: Arc<AtomicBool>,
-) {
-    use std::sync::Arc;
-
-    use bytes::BytesMut;
-    use magnetar::proto::{FrameError, decode_one, encode_command, pb};
-    use tokio::sync::Mutex as AsyncMutex;
-
-    let (mut ri, wi) = inbound.into_split();
-    let (mut ro, mut wo) = outbound.into_split();
-    let wi = Arc::new(AsyncMutex::new(wi));
-
-    // broker → client: forward real broker frames to the client writer.
-    let wi_b2c = Arc::clone(&wi);
-    let b2c = async move {
-        let mut buf = vec![0u8; 16 * 1024];
-        loop {
-            match ro.read(&mut buf).await {
-                Ok(0) | Err(_) => return,
-                Ok(n) => {
-                    let mut w = wi_b2c.lock().await;
-                    if w.write_all(&buf[..n]).await.is_err() {
-                        return;
-                    }
-                    let _ = w.flush().await;
-                }
-            }
-        }
-    };
-
-    // client → broker: forward everything EXCEPT `CommandProducer`, which we
-    // bounce back to the client as a transient error instead of forwarding.
-    let wi_c2b = Arc::clone(&wi);
-    let c2b = async move {
-        let mut read_buf = BytesMut::with_capacity(64 * 1024);
-        let mut tmp = vec![0u8; 16 * 1024];
-        loop {
-            loop {
-                let mut framed = read_buf.clone().freeze();
-                let before = framed.len();
-                let frame = match decode_one(&mut framed) {
-                    Ok(f) => f,
-                    Err(FrameError::Incomplete { .. }) => break,
-                    Err(_) => return,
-                };
-                let consumed = before - framed.len();
-                let raw = read_buf.split_to(consumed);
-                if let (Ok(pb::base_command::Type::Producer), Some(p)) = (
-                    pb::base_command::Type::try_from(frame.command.r#type),
-                    frame.command.producer.as_ref(),
-                ) && (reject_all || !rejected_once.swap(true, Ordering::SeqCst))
-                {
-                    let err = pb::BaseCommand {
-                        r#type: pb::base_command::Type::Error as i32,
-                        error: Some(pb::CommandError {
-                            request_id: p.request_id,
-                            error: if reject_all {
-                                pb::ServerError::ServiceNotReady as i32
-                            } else {
-                                pb::ServerError::ProducerBusy as i32
-                            },
-                            message: if reject_all {
-                                "bundle not served; please redo the lookup".to_owned()
-                            } else {
-                                "producer owner is moving".to_owned()
-                            },
-                        }),
-                        ..Default::default()
-                    };
-                    let mut out = BytesMut::new();
-                    if encode_command(&mut out, &err).is_err() {
-                        return;
-                    }
-                    let mut w = wi_c2b.lock().await;
-                    if w.write_all(&out).await.is_err() {
-                        return;
-                    }
-                    let _ = w.flush().await;
-                } else if wo.write_all(&raw).await.is_err() {
-                    return;
-                } else {
-                    let _ = wo.flush().await;
-                }
-            }
-            match ri.read(&mut tmp).await {
-                Ok(0) | Err(_) => return,
-                Ok(n) => read_buf.extend_from_slice(&tmp[..n]),
-            }
-        }
-    };
-
-    tokio::join!(c2b, b2c);
-}
-
-/// Bind a loopback gate that forges transient producer-open rejects (see
-/// [`splice_with_producer_open_poison`]). Returns the gate `host:port`.
+/// With `reject_all`, every producer open is answered with a forged transient `ServiceNotReady`
+/// `CommandError` — the "bundle not served, please redo the lookup" disposition. The real broker
+/// never sees the open, so the bundle is never served and the client's bounded transient-retry
+/// loop spins until its configured retry count is exhausted and the open is terminalized.
+/// Without it, only the first producer open is answered with `ProducerBusy`; every later one
+/// reaches the real broker.
 async fn spawn_producer_open_poison_gate(
     broker_host: String,
     broker_port: u16,
     reject_all: bool,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let gate_addr = listener.local_addr()?;
-    let rejected_once = Arc::new(AtomicBool::new(false));
-    tokio::spawn(async move {
-        loop {
-            let Ok((inbound, _peer)) = listener.accept().await else {
-                return;
-            };
-            let host = broker_host.clone();
-            let rejected_once = rejected_once.clone();
-            tokio::spawn(async move {
-                let Ok(outbound) = TcpStream::connect((host.as_str(), broker_port)).await else {
-                    return;
-                };
-                splice_with_producer_open_poison(inbound, outbound, reject_all, rejected_once)
-                    .await;
-            });
+    let rejected_once = AtomicBool::new(false);
+    let predicate: OpenRejectPredicate = Arc::new(move |command: &pb::BaseCommand| {
+        command.producer.as_ref()?;
+        if reject_all {
+            return Some((
+                pb::ServerError::ServiceNotReady,
+                "bundle not served; please redo the lookup".to_owned(),
+            ));
         }
+        if rejected_once.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        Some((
+            pb::ServerError::ProducerBusy,
+            "producer owner is moving".to_owned(),
+        ))
     });
-    Ok(format!("{}:{}", gate_addr.ip(), gate_addr.port()))
+    spawn_open_reject_gate(broker_host, broker_port, predicate).await
 }
 
 /// #302 (e2e): with every producer-open transiently rejected by the gate (the
