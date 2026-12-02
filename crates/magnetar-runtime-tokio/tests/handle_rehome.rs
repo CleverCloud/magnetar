@@ -497,8 +497,21 @@ async fn run_session(mut stream: tokio::net::TcpStream, world: Arc<World>, broke
     }
 }
 
+/// Install, once per test binary, a subscriber that enables every event and discards the output,
+/// so the fields and messages of the re-attach and re-home events are evaluated as they are in a
+/// deployment that records them. Without one an event's body never runs, and the coverage gate
+/// attributes each of its field and message lines on its own (LLVM 23 line attribution). Every
+/// scripted broker installs it before it binds, so each test's own events are recorded.
+fn log_every_event() {
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::TRACE)
+        .with_writer(std::io::sink)
+        .try_init();
+}
+
 /// Bind broker `index`; returns its `pulsar://` URL.
 async fn spawn_broker(world: &Arc<World>, index: usize) -> String {
+    log_every_event();
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("broker bind");
     let url = format!("pulsar://{}", listener.local_addr().expect("local_addr"));
     let world = world.clone();

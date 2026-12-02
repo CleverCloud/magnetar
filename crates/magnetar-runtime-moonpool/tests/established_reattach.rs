@@ -390,9 +390,22 @@ async fn run_conn(stream: &mut tokio::net::TcpStream, script: &Script) {
     }
 }
 
+/// Install, once per test binary, a subscriber that enables every event and discards the output,
+/// so the fields and messages of the re-attach and re-home events are evaluated as they are in a
+/// deployment that records them. Without one an event's body never runs, and the coverage gate
+/// attributes each of its field and message lines on its own (LLVM 23 line attribution). Every
+/// scripted broker installs it before it binds, so each test's own events are recorded.
+fn log_every_event() {
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::TRACE)
+        .with_writer(std::io::sink)
+        .try_init();
+}
+
 /// Bind the scripted broker; returns its `host:port` (the moonpool engine dials a bare
 /// address, not a `pulsar://` URL).
 async fn spawn_broker(script: Arc<Script>) -> String {
+    log_every_event();
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("broker bind");
     let addr = listener.local_addr().expect("local_addr");
     tokio::spawn(async move {
@@ -678,39 +691,45 @@ async fn send_times_out_while_reattaching_but_producer_survives() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn established_reattach_limit_surfaces_typed_terminal_send_error() {
     local(async {
-        let script = script_with(|s| {
-            *s.close_producer.lock() = Some(None);
-            s.hold_producer.store(true, Ordering::SeqCst);
-        });
-        let client = connect(&script, Some(1)).await;
-        let producer = open(
-            &client,
-            "persistent://public/default/limit-935-moonpool",
-            None,
-        )
-        .await;
-        tokio::time::timeout(HANG_GUARD, producer.send(outgoing(b"first")))
-            .await
-            .expect("first send did not time out")
-            .expect("first send ok");
-        let in_flight = tokio::time::timeout(HANG_GUARD, producer.send(outgoing(b"in-flight")))
-            .await
-            .expect("send did not hang");
-        let later = tokio::time::timeout(HANG_GUARD, producer.send(outgoing(b"later")))
-            .await
-            .expect("send did not hang");
-        for outcome in [in_flight, later] {
-            match outcome {
-                Err(ClientError::Terminated(failure)) => {
-                    assert_eq!(failure.kind, TerminalFailureKind::ReattachLimitExceeded);
-                    assert_eq!(failure.code, pb::ServerError::ServiceNotReady as i32);
+        // Both client shapes: the limit set on a routed client reaches its connection pool,
+        // and a pool-less client, which has none, keeps it on its one connection.
+        for routed in [true, false] {
+            let script = script_with(|s| {
+                *s.close_producer.lock() = Some(None);
+                s.hold_producer.store(true, Ordering::SeqCst);
+            });
+            let client = connect_shape(&script, routed)
+                .await
+                .with_established_reattach_limit(Some(1));
+            let producer = open(
+                &client,
+                "persistent://public/default/limit-935-moonpool",
+                None,
+            )
+            .await;
+            tokio::time::timeout(HANG_GUARD, producer.send(outgoing(b"first")))
+                .await
+                .expect("first send did not time out")
+                .expect("first send ok");
+            let in_flight = tokio::time::timeout(HANG_GUARD, producer.send(outgoing(b"in-flight")))
+                .await
+                .expect("send did not hang");
+            let later = tokio::time::timeout(HANG_GUARD, producer.send(outgoing(b"later")))
+                .await
+                .expect("send did not hang");
+            for outcome in [in_flight, later] {
+                match outcome {
+                    Err(ClientError::Terminated(failure)) => {
+                        assert_eq!(failure.kind, TerminalFailureKind::ReattachLimitExceeded);
+                        assert_eq!(failure.code, pb::ServerError::ServiceNotReady as i32);
+                    }
+                    other => panic!("expected a typed terminal failure, got {other:?}"),
                 }
-                other => panic!("expected a typed terminal failure, got {other:?}"),
             }
+            assert!(producer.is_terminal());
+            assert!(matches!(producer.state(), HandleState::Terminated(_)));
+            client.close().await;
         }
-        assert!(producer.is_terminal());
-        assert!(matches!(producer.state(), HandleState::Terminated(_)));
-        client.close().await;
     })
     .await;
 }

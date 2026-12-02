@@ -239,6 +239,12 @@ A record-less file in a gated package hard-fails when it contains a non-test fun
 Executable `unreachable!`, `unimplemented!`, and `todo!` lines remain gated. Missing `DA:` mappings inside an otherwise recorded file remain an unresolved follow-up rather than a lexical hard verdict.
 Module/export/constant/bodyless-declaration-only files remain advisory because they have no executable coverage mapping.
 
+Line attribution depends on the toolchain: CI runs stable Rust with its own `llvm-tools-preview`, which is LLVM 23 from Rust 1.99 on, so a local run must use the same toolchain and those tools.
+A system `llvm-cov` / `llvm-profdata` of an older LLVM rejects LLVM 23 raw profiles, and pairing it with an older LLVM 22 toolchain credits lines the LLVM 23 report marks as missed; that pairing is how a local pass can hide a CI failure.
+Under LLVM 23 three shapes report as lines of their own, each with the count of the code it holds rather than of the statement around it.
+The closing brace of an `if` or `if let` without `else` carries the not-taken edge, a line holding only a closure (`.map_err(|_| …)`) carries the closure's count, and each field or message line of a `tracing` event carries the event body, which runs only when a subscriber enables the level.
+Drive both edges, or keep an edge no test can reach inside one expression; exercise the closure; and run the events under the once-per-binary `log_every_event` sink subscriber that runtime and differential tests install.
+
 The original six-package widening measured 63 `SF:` records on 2026-07-31.
 ADR-0120 adds the façade and fake without claiming a later record total. ADR-0118's isolated target, output-only LCOV, artifact rejection, and cleanup behavior remain unchanged; ADR-0121 separates Moonpool and Tokio evidence domains. After test failure, both domains still attempt fresh reports, publish only valid current-pass reports, and retain a fatal test verdict; collection failures are reported separately (ADR-0123).
 
