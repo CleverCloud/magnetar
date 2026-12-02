@@ -1,9 +1,13 @@
 # ADR-0069 — Bounded transient producer-open / subscribe retry + recoverable-vs-terminal receive gating
 
-- **Status**: Accepted; fixed retry policy superseded by ADR-0080, receive gating retained
+- **Status**: Accepted; fixed retry policy superseded by ADR-0080, receive gating retained; § 2 amended by [ADR-0157](0157-reattach-established-handles-until-closed-and-rehome-on-ownership-move.md) (terminal give-up applies to established handles only on the Java terminal set or an opt-in limit, and surfaces a typed `TerminalFailure`)
 - **Date**: 2026-06-22
 - **Decider**: Florentin Dubois
 - **Tags**: reconnect, resilience, runtime, sans-io
+
+> **Amendment (2026-12-02, [ADR-0157](0157-reattach-established-handles-until-closed-and-rehome-on-ownership-move.md)).** The terminal give-up of § 2 no longer follows from an exhausted retry count for a handle that has attached once.
+> An established producer or consumer is terminalized only by the Java terminal set (`TopicNotFound` for both, plus `TopicTerminatedError` and `ProducerFenced` for a producer) or by the opt-in `established_reattach_limit`, and the failure is stored as a typed `TerminalFailure` that sends and receives return as `ClientError::Terminated`.
+> The `fail_producer_open` / `fail_consumer_subscribe` entry points, `is_terminally_closed`, `consumer_handle_is_terminal` and the recoverable receive gating of § 3 stay in force.
 
 ## Context
 

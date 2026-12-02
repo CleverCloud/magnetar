@@ -1,9 +1,15 @@
 # ADR-0038 — Split the global Connection mutex into per-handle slots
 
-- **Status**: Accepted
+- **Status**: Accepted (amended by [ADR-0157](0157-reattach-established-handles-until-closed-and-rehome-on-ownership-move.md), two connection mutexes held together inside handle relocation only)
 - **Date**: 2026-05-27
 - **Decider**: Florentin Dubois
 - **Tags**: architecture, performance, concurrency, sans-io
+
+> **Amendment (2026-12-02, [ADR-0157](0157-reattach-established-handles-until-closed-and-rehome-on-ownership-move.md)).** The lock order gains one exception, for re-homing an established handle to another broker connection.
+> Inside `relocate_handle`, and nowhere else, two connection mutexes may be held together, always acquired in ascending address order; per-slot mutexes are taken only after both.
+> The engine-side `HandleBinding` and the client-wide binding registry are leaf locks: nothing is acquired while either is held, and no waker runs under them.
+> A source-scanning unit test in each engine (`only_relocate_handle_holds_two_connection_guards`) fails if any other function holds two connection guards.
+> Everything else in this ADR stays in force, including global → per-slot, never the reverse.
 
 ## Context
 

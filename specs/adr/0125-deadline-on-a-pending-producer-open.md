@@ -1,9 +1,13 @@
 # ADR-0125 — Give a pending `ProducerOpen` an `operation_timeout` deadline
 
-- **Status**: Accepted
+- **Status**: Accepted (amended by [ADR-0157](0157-reattach-established-handles-until-closed-and-rehome-on-ownership-move.md), the expiry's disposition)
 - **Date**: 2026-11-02
 - **Decider**: Florentin Dubois
 - **Tags**: producer, recovery, sans-io, timeouts, bundle-unload, issue-887
+
+> **Amendment (2026-12-02, [ADR-0157](0157-reattach-established-handles-until-closed-and-rehome-on-ownership-move.md)).** An expired pending open of an established producer is fed to the ADR-0157 policy point instead of `should_retry_after_failure`.
+> By default it re-issues for as long as the producer lives; it terminalizes only when the opt-in `established_reattach_limit` is exhausted, as `ReattachLimitExceeded` with code `-1` and "producer open timeout".
+> The deadline itself, its baseline and its single predicate are unchanged, and an open adopted on another connection by a re-home arms it too.
 
 ## Context
 

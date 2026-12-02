@@ -425,6 +425,7 @@ The pattern is the same one [`quinn`] _would_ be using if it didn't ship its own
 | `arc_swap::ArcSwap`                                          | rare config-rotation slots                                                                                                                                                      | Lock-free swap.                                                                                                                                                                  |
 | `slab::Slab`                                                 | per-future Waker keyspace                                                                                                                                                       | O(1) insertion + removal.                                                                                                                                                        |
 | `parking_lot::Mutex<BTreeMap<u64, Waker>>`                   | `magnetar_proto::MemoryLimitController.waiters` (one per client)                                                                                                                | Parked `ProducerBlock` sends keyed by never-reused ids; a leaf lock (ADR-0111).                                                                                                  |
+| `parking_lot::Mutex<Arc<ConnectionShared>>`                  | `HandleBinding.current` (one per producer / consumer), the client's binding registry                                                                                            | The connection a handle is bound to, retargeted by a re-home; leaf locks (ADR-0157).                                                                                             |
 
 Anything not on this list either has a justification in [GUIDELINES.md](GUIDELINES.md) or is a candidate for removal.
 
@@ -449,6 +450,12 @@ A third lock sits below both: the waiter mutex of the client-wide `magnetar_prot
 It is a **leaf**: nothing is acquired while it is held, and no waker is woken or dropped under it.
 Releasing a publish's memory reservation takes it, and that may happen under the global lock — an `OpSend` dropped by the receipt arm — but never under a per-slot lock: the producer state machine hands every removed `OpSend` back to its `Connection` caller, which drops it after the slot guard.
 The full order is **global → per-slot → memory-limit waiters**.
+
+Re-homing an established handle to another broker connection ([ADR-0157](specs/adr/0157-reattach-established-handles-until-closed-and-rehome-on-ownership-move.md)) is the one place two connection mutexes are held together.
+`relocate_handle` locks the old and the new connection in ascending address order, takes the handle from the old one, adopts it on the new one, and retargets the handle's `HandleBinding` while both locks are held; per-slot mutexes are taken only after both, and wakers run only after both are released.
+`HandleBinding` (the handle's current `Arc<ConnectionShared>` plus a generation counter) and the client-wide binding registry are leaf locks: nothing is acquired while either is held.
+Per-handle access snapshots the binding, locks that connection, and re-checks the generation, so a future that locks the old connection after a move retries on the new one.
+Each engine's `only_relocate_handle_holds_two_connection_guards` unit test scans its own sources and fails if any other function holds two connection guards.
 
 #### Schema — state layout (where each field lives)
 
@@ -823,8 +830,13 @@ Retry ownership depends on whether the handle has ever attached:
 
 1. **Provisional setup is client-owned and routing-aware.** Before the first `ProducerSuccess` or subscribe acknowledgement, `Connection::handle_command_error` removes the provisional handle and emits `ProducerOpenFailed` or `SubscribeFailed`.
    The runtime client backs off, re-runs lookup and target resolution, and creates a fresh provisional handle on the resolved connection, so a redirect or ownership move can route the retry to a different broker.
-2. **Established reattachment is driver-owned and connection-local.** After a handle has attached at least once, a retryable reattachment failure retains its state and emits `ProducerOpenFailedTransient` or `SubscribeFailedTransient`.
-   The driver sleeps, runs `lookup_then(topic)`, and invokes `retry_producer_open_if_current(handle, failed_request_id)` or `retry_consumer_subscribe_if_current(handle, failed_request_id)` for that established handle; the failed request id makes a delayed retry a no-op when a newer reconnect rebuild or retry generation has already superseded it.
+2. **Established reattachment is driver-owned and follows the owning broker** ([ADR-0157](specs/adr/0157-reattach-established-handles-until-closed-and-rehome-on-ownership-move.md)).
+   After a handle has attached at least once, every reattachment failure — a `CommandError` on the current re-attach, an ADR-0125 open-timeout expiry, or a retry-leg lookup failure — goes through `Connection::note_established_failure`, which retains the handle's state and decides `Retry` or `Terminal`.
+   Only the Java terminal set ends an established handle (`TopicNotFound`; plus `TopicTerminatedError` and `ProducerFenced` for a producer), or the opt-in `established_reattach_limit`; `max_retries` does not.
+   On `Retry` the driver sleeps `Connection::reattach_delay` (exponential to `max_backoff`, jittered per handle, zero after a close that named an assigned broker URL), resolves the owner through the client's authoritative lookup with redirect chase, and compares `BrokerIdentity`.
+   The same broker invokes `retry_producer_open_if_current(handle, failed_request_id)` or `retry_consumer_subscribe_if_current(handle, failed_request_id)` in place; another broker re-homes the handle through `relocate_handle` (see the lock-ordering invariant below).
+   The failed request id makes a delayed retry a no-op when a newer reconnect rebuild or retry generation has already superseded it.
+   Scalable `segment://` children keep the bounded ADR-0080 leg on their own connection: `max_retries`, an in-place `lookup_then(topic)`, and a terminal `Redirected`.
    Producer and consumer retry lookup legs run only on a connected session and are awakened when their active request generation is replaced, so a blackholed lookup cannot outlive the generation that authorized it.
    Producer sends remain staged until `ProducerSuccess`; consumer flow remains gated until the subscribe acknowledgement.
    A driver-owned consumer reattachment acknowledgement updates durable attachment state and releases gated flow without emitting an unowned `SubscribeAcked` event.
@@ -834,7 +846,8 @@ Retry ownership depends on whether the handle has ever attached:
    A user-owned subscribe or seek additionally keeps one stable logical waiter token while retry and reconnect replace its active wire `RequestId`; only the current active request can complete that token, so an older same-handle acknowledgement cannot satisfy the waiter or release flow.
    Completion remains durable across reset but is consumed only on a connected rebuilt session, and dropping the waiter transfers the active or next rebuilt subscribe to flow ownership.
 3. **Retry budgets stay distinct.** Provisional attachment retries consume the caller operation's attachment counter and shared deadline.
-   Established lifecycle reattachment uses an independent per-handle counter under the same configured policy and does not consume the completed setup operation's count or deadline.
+   Established lifecycle reattachment uses an independent per-handle counter and does not consume the completed setup operation's count or deadline.
+   That counter is a backoff input, a diagnostic surfaced as `HandleState::Reattaching { attempts, .. }`, and the input to the opt-in limit; it resets on a successful re-attach and survives a transport reset.
 
 Tokio performs provisional and established retry sleeps on `tokio::time`.
 Moonpool routes both through the injected `TimeProvider`, preserving deterministic virtual-time behavior.

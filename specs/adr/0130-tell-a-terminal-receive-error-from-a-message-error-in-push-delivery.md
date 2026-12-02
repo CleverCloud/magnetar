@@ -1,9 +1,12 @@
 # ADR-0130 — Tell a terminal receive error from an error about one message in the push-delivery loops
 
-- **Status**: Accepted (amends the "Clean shutdown" rule of [ADR-0064](0064-consumer-message-listener-push-delivery.md) for the single-topic poller, the wrapper poller and the `TableView` drain, and fixes the pull `receive()` of the multi-topic and pattern consumers on a terminal child; exposes the receive gate of [ADR-0069](0069-bounded-transient-open-retry-and-recoverable-receive-gating.md) without changing it — everything else in ADR-0064 remains binding)
+- **Status**: Accepted (amended by [ADR-0157](0157-reattach-established-handles-until-closed-and-rehome-on-ownership-move.md): a broker-terminalized child now resolves `Err(Terminated)` rather than `Err(Closed)`; amends the "Clean shutdown" rule of [ADR-0064](0064-consumer-message-listener-push-delivery.md) for the single-topic poller, the wrapper poller and the `TableView` drain, and fixes the pull `receive()` of the multi-topic and pattern consumers on a terminal child; exposes the receive gate of [ADR-0069](0069-bounded-transient-open-retry-and-recoverable-receive-gating.md) without changing it — everything else in ADR-0064 remains binding)
 - **Date**: 2026-11-19
 - **Decider**: Florentin Dubois
 - **Tags**: consumer, push-delivery, listener, table-view, error-handling, runtime
+
+> **Amendment (2026-12-02, [ADR-0157](0157-reattach-established-handles-until-closed-and-rehome-on-ownership-move.md)).** Where this ADR says a terminal consumer resolves `Err(Closed)`, a consumer the broker terminalized now resolves `Err(ClientError::Terminated(..))`, and the wrappers return `PulsarError::Terminated` for a lone or all-terminal child.
+> The decision is unchanged: the loops key their exit on `is_terminal()`, not on the error value.
 
 ## Context
 

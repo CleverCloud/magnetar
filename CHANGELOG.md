@@ -6,6 +6,46 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Upgrading from 2.1
+
+- `ClientError` of `magnetar-runtime-tokio` and of `magnetar-runtime-moonpool`, and the façade's `PulsarError`, gain a `Terminated(TerminalFailure)` variant.
+  An exhaustive `match` on any of them needs a new arm.
+- `OperationRetryConfig::max_retries` no longer bounds a producer or consumer that has attached once; it keeps bounding first creates and subscribes, lookups and partition metadata.
+  To keep a bound on re-attaching handles, set `ClientBuilder::established_reattach_limit(n)` (or `Client::with_established_reattach_limit(Some(n))` on a runtime client).
+- A send or receive on a handle the broker terminally failed now returns `ClientError::Terminated` / `PulsarError::Terminated` instead of `ClientError::Protocol`, `ClientError::Other`, `ClientError::PeerClosed`, `ClientError::Closed` or a stringified `PulsarError::Other`.
+  Match the typed `TerminalFailure` (`kind`, `code`, `message`) instead of the error text.
+  A connection-level failure (a driver exit or a supervisor give-up) still returns `PeerClosed` on send and `Closed` on receive.
+- A send on a clone of a producer the user closed now returns `ClientError::Closed` on both engines, instead of `ClientError::Protocol(InvariantViolation)` on tokio and `ClientError::Other` on moonpool.
+- Producer and consumer ids on the wire come from one client-wide sequence, so ids on pool connections are no longer per-connection.
+
+### Added
+
+- **`HandleState` and typed terminal failures** ([ADR-0157](specs/adr/0157-reattach-established-handles-until-closed-and-rehome-on-ownership-move.md)).
+  `Producer::state()`, `Consumer::state()`, `TypedProducer::state()`, `PartitionedProducer::partition_states()` and `MultiTopicsConsumer::child_states()` / `PatternConsumer::child_states()` report `Ready`, `Reattaching { attempts, last_error }`, `Terminated(TerminalFailure)` or `Closed`.
+  `terminal_failure()` and `is_terminal()` on the producers, and `terminal_failure()` on the consumers, return the broker's refusal as a `TerminalFailure` of kind `TopicNotFound`, `TopicTerminated`, `ProducerFenced`, `ReattachLimitExceeded` or `Rejected`.
+  A producer's `is_terminal()` is also `true` when its connection is gone for good with no driver left to reconnect it; `terminal_failure()` is then `None` and sends return `PeerClosed`.
+  `ProducerApi` and `ConsumerApi` gain these as provided methods, so external implementors need no change.
+  `TerminalFailure`, `TerminalFailureKind` and `HandleState` are re-exported from `magnetar`.
+- **`ClientBuilder::established_reattach_limit(u32)`** and `Client::with_established_reattach_limit(Option<u32>)` on both runtime clients bound how many failed re-attaches an established handle survives; the default is unbounded.
+
+### Changed
+
+- **An established producer or consumer re-attaches until it is closed, as in the Java client** ([ADR-0157](specs/adr/0157-reattach-established-handles-until-closed-and-rehome-on-ownership-move.md), [#935](https://github.com/CleverCloud/magnetar/issues/935)).
+  Only `TopicNotFound` (and, for a producer, `TopicTerminatedError` or `ProducerFenced`) or the opt-in limit ends it; every other refusal, including `ServiceNotReady`, authorization errors and `IncompatibleSchema`, is retried.
+  Pending sends keep queueing and fail only on their own `send_timeout`.
+  Scalable `segment://` children keep the bounded `max_retries` policy, because their controller re-assigns them.
+- **An established handle follows its topic to the owning broker.** Each retry resolves the owner through an authoritative lookup with redirect chase, and a handle whose owner is another broker is re-homed to that broker's connection with its id, its queued and in-flight sends, its receive queue and its waiters.
+  A close that names an assigned broker URL makes the first retry immediate.
+  `is_connected()` keeps describing the shared connection; use `is_ready()` or `state()` for one handle.
+- Re-attach failures log at WARN on the first failure, every power of two and every change of error code (DEBUG otherwise), with `attempts` and `next_delay_ms`; a re-home logs one INFO naming the old and new broker.
+
+### Fixed
+
+- **Established producers and consumers no longer die after a bundle unload** ([#935](https://github.com/CleverCloud/magnetar/issues/935)).
+  An unloaded bundle terminalized every established handle after `max_retries` refused re-attaches (about 50 s with the default policy), after which every send failed with `send: producer rejected send` and the application had to rebuild the producer; a bundle moved to another broker was retried against the old owner until then.
+- A retry-leg lookup that ended in an unexpected outcome (such as a connection reset mid-lookup) no longer strands the handle without any further retry.
+- A `CommandCloseConsumer` naming an assigned broker URL no longer leaves an established consumer detached for good: it resubscribes in place, as a close without a URL already did.
+
 ## [2.1.0] - 2026-11-24
 
 ### Upgrading from 2.0

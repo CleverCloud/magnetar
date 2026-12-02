@@ -1,9 +1,14 @@
 # ADR-0106 — Re-attach a broker-closed producer in place on a live connection
 
-- **Status**: Accepted (its recorded pending-`ProducerOpen` deadline residual is fixed by [ADR-0125](0125-deadline-on-a-pending-producer-open.md) for the producer path; the consumer half of that residual stays open)
+- **Status**: Accepted (its recorded pending-`ProducerOpen` deadline residual is fixed by [ADR-0125](0125-deadline-on-a-pending-producer-open.md) for the producer path; the consumer half of that residual stays open; its cross-broker consequence is fixed by [ADR-0157](0157-reattach-established-handles-until-closed-and-rehome-on-ownership-move.md))
 - **Date**: 2026-09-17
 - **Decider**: Florentin Dubois
 - **Tags**: producer, recovery, sans-io, bundle-unload, issue-451
+
+> **Amendment (2026-12-02, [ADR-0157](0157-reattach-established-handles-until-closed-and-rehome-on-ownership-move.md)).** The consequence "a cross-broker bundle move is degraded, not fixed" no longer holds.
+> A rejected in-place re-attach now runs a retry leg that resolves the owner through an authoritative lookup, chases a redirect, and re-homes the producer to the owning broker's connection.
+> A close carrying `assigned_broker_service_url = Some(_)` additionally makes that first leg immediate, and the consumer twin takes the same in-place resubscribe for `Some(_)` as for `None`.
+> The re-attach is no longer bounded by the ADR-0080 budget for an established producer.
 
 ## Context
 
