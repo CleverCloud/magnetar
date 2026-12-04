@@ -41,8 +41,9 @@ env:
 # Cloud (label `clever-magnetar`): a fixed pool, one job per machine at a
 # time, so a job waits for a free machine instead of failing. `deny` (a Docker
 # action) and the Pulsar e2e jobs (Docker Compose) stay on GitHub-hosted
-# runners, and so does the nightly seed sweep, whose 128 jobs would hold the
-# pool for hours. `xtask-gates.yml` follows the same rules.
+# runners, and so do `test`, whose build needs more disk than a pool machine
+# has, and the nightly seed sweep, whose 128 jobs would hold the pool for
+# hours. `xtask-gates.yml` follows the same rules.
 #   - A pull request from a fork keeps a GitHub-hosted runner: the self-hosted
 #     machines are not recreated between two jobs.
 #   - A job there has no `sudo` and the image already carries the system
@@ -150,12 +151,13 @@ jobs:
     # ADR-0098 splits the former aggregate job into one non-e2e cell (this job)
     # and four e2e cells per Pulsar broker version (the `e2e` job below).
     # ADR-0046 still governs semantics: no e2e feature gate or #[ignore].
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-26.04' || 'clever-magnetar' }}
+    # Stays on a GitHub-hosted runner: this build fills the disk of a Clever
+    # Cloud runner (`No space left on device` 85 s into a cold build).
+    runs-on: ubuntu-26.04
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v7
       - name: Free disk space
-        if: runner.environment == 'github-hosted'
         uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
         with:
           android: true
@@ -167,10 +169,7 @@ jobs:
           swap-storage: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: v0-rust-${{ runner.environment }}
       - name: Install libkrb5-dev + libclang-dev (for libgssapi via bindgen)
-        if: runner.environment == 'github-hosted'
         run: sudo apt-get update && sudo apt-get install -y libkrb5-dev libclang-dev
       - name: Run non-e2e tests
         run: |
