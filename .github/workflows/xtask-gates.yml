@@ -78,7 +78,7 @@ jobs:
     # Greps the tokio + moonpool test-attribute counts; no build, no apt
     # deps. Compiling the xtask binary itself does not need protoc (only
     # `xtask codegen` does — see ci.yml's codegen-check job).
-    runs-on: ubuntu-26.04
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-26.04' || 'clever-magnetar' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -86,6 +86,8 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v0-rust-${{ runner.environment }}
       - run: cargo run --manifest-path xtask/Cargo.toml -- check-runtime-test-parity
 
   crypto-matrix:
@@ -94,7 +96,7 @@ jobs:
     # {tokio, tokio+moonpool} plus the magnetar-auth-athenz signer matrix.
     # The FIPS cells build aws-lc-fips-sys's C library, so reclaim runner
     # disk like the test / e2e jobs do.
-    runs-on: ubuntu-26.04
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-26.04' || 'clever-magnetar' }}
     # 180 min covers the 16-cell build matrix on a cold cache. The FIPS
     # cells alone take ~10–15 min each on the runner; non-FIPS cells
     # ~3–5 min. Previous 120 was tight and led to mid-matrix cancels on
@@ -105,6 +107,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Free disk space
+        if: runner.environment == 'github-hosted'
         uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
         with:
           android: true
@@ -116,6 +119,8 @@ jobs:
           swap-storage: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v0-rust-${{ runner.environment }}
       # `aws-lc-sys` 0.41+ (pulled in by every non-FIPS crypto cell via
       # rustls' aws_lc_rs provider) runs its `compiler_features_tests`
       # probe through `clang` and PANICS if the tool is not found. The
@@ -125,6 +130,7 @@ jobs:
       # headers so every cell of the matrix builds. Also install the
       # libgssapi headers for the `auth-sasl-kerberos` feature path.
       - name: Install clang + llvm + libclang-dev + libkrb5-dev (aws-lc, FIPS delocate, GSSAPI)
+        if: runner.environment == 'github-hosted'
         # `llvm` ships the unversioned /usr/bin/llvm-ar + /usr/bin/llvm-ranlib
         # that the job-level AR/RANLIB env below points at for every cell (not
         # just the FIPS ones — the env is set at step level, whereas xtask's
@@ -145,7 +151,7 @@ jobs:
   sim-coverage:
     name: sim-coverage (isolated Moonpool + Tokio patch coverage)
     if: ${{ github.event_name != 'pull_request' || github.base_ref != 'main' }}
-    runs-on: ubuntu-26.04
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-26.04' || 'clever-magnetar' }}
     # Budget for one instrumented `--all-features` build of the moonpool +
     # differential test binaries and their dependency closure
     # (aws-lc-fips-sys included) plus the sim run itself. Widening the
@@ -181,6 +187,7 @@ jobs:
       # data over the wider report package set. Reclaim disk like the heavy
       # build jobs.
       - name: Free disk space
+        if: runner.environment == 'github-hosted'
         uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
         with:
           android: true
@@ -194,6 +201,8 @@ jobs:
         with:
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v0-rust-${{ runner.environment }}
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov@0.9.1
@@ -211,5 +220,6 @@ jobs:
       # the crypto-matrix job — where its absence surfaced as cc-rs
       # `failed to find tool "llvm-ar"`.
       - name: Install clang + llvm + libclang-dev + libkrb5-dev (aws-lc, FIPS delocate, GSSAPI)
+        if: runner.environment == 'github-hosted'
         run: sudo apt-get update && sudo apt-get install -y clang llvm libclang-dev libkrb5-dev
       - run: cargo run --manifest-path xtask/Cargo.toml -- check-sim-coverage
