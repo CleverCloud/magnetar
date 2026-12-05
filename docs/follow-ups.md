@@ -27,7 +27,6 @@ Status tags: ⚡ ready to dispatch · 🔗 blocked on external dep · ⏳ blocke
 | 17  | [The PIP-33 marker branch returns before `maybe_flow`](#17-the-pip-33-marker-branch-returns-before-maybe_flow)                                                         | 🟡 deferred              |
 | 18  | [`dead_letter_pending` is unbounded and never auto-drained](#18-dead_letter_pending-is-unbounded-and-never-auto-drained)                                               | 🧠 needs design decision |
 | 19  | [Re-home on PIP-188 `TopicMigrated` without a supervised reconnect](#19-re-home-on-pip-188-topicmigrated-without-a-supervised-reconnect)                               | 🧠 needs design decision |
-| 20  | [No deadline on a pending `Subscribe` request](#20-no-deadline-on-a-pending-subscribe-request)                                                                         | ⚡ ready to dispatch     |
 | 21  | [Optional partitioned-router readiness skip](#21-optional-partitioned-router-readiness-skip)                                                                           | 🧠 needs design decision |
 | 22  | [Memory reservations of publishes the broker will never answer](#22-memory-reservations-of-publishes-the-broker-will-never-answer)                                     | 🟡 deferred              |
 | 23  | [Dropped send futures leave their outcome behind](#23-dropped-send-futures-leave-their-outcome-behind)                                                                 | ⚡ ready to dispatch     |
@@ -41,6 +40,9 @@ Status tags: ⚡ ready to dispatch · 🔗 blocked on external dep · ⏳ blocke
 | 32  | [A parked `flush` is not woken by the send-timeout sweep](#32-a-parked-flush-is-not-woken-by-the-send-timeout-sweep)                                                   | ⚡ ready to dispatch     |
 | 33  | [Grouped acks and flow credit while a consumer is detached](#33-grouped-acks-and-flow-credit-while-a-consumer-is-detached)                                             | 🧠 needs design decision |
 | 34  | [A stale registration on the old broker after an open-timeout re-home](#34-a-stale-registration-on-the-old-broker-after-an-open-timeout-re-home)                       | 🔬 needs reproduction    |
+| 35  | [A zero-queue consumer's connection-owned post-seek re-subscribe has no deadline](#35-a-zero-queue-consumers-connection-owned-post-seek-re-subscribe-has-no-deadline)  | 🟡 deferred              |
+| 36  | [The producer open deadline keeps the stale `last_activity` baseline](#36-the-producer-open-deadline-keeps-the-stale-last_activity-baseline)                           | ⚡ ready to dispatch     |
+| 37  | [Two residuals around the consumer retry leg](#37-two-residuals-around-the-consumer-retry-leg)                                                                         | 🔬 needs reproduction    |
 
 ---
 
@@ -86,18 +88,6 @@ Java instead re-homes the migrated handles straight to the new cluster's broker 
 
 **Why it stays open.** ADR-0157 deliberately does not claim the migration path: the degraded route above has no dedicated test, a migration crosses clusters (the lookup and the allow-list then answer for another cluster), and dropping the whole connection detaches handles the migration did not concern.
 Closing it means turning `TopicMigrated` into a per-handle re-home through the ADR-0157 move, with the ADR-0024 five layers.
-
-## 20. No deadline on a pending `Subscribe` request
-
-**Gap.** `Connection::handle_timeout` now sweeps `PendingRequestKind::Ack` and `PendingRequestKind::ProducerOpen` ([ADR-0125](../specs/adr/0125-deadline-on-a-pending-producer-open.md), issue #887), but not `PendingRequestKind::ConsumerSubscribe`.
-A `CommandSubscribe` the broker never answers still leaves the consumer with its flow gate unarmed and `subscribe_waiter_request = Some(_)` forever, and it makes every LATER broker `CommandCloseConsumer` ineligible for the issue #307 in-place re-subscribe for the same reason the producer path had: an in-flight open is a refusal.
-
-**Why it stays open.** The producer half was closed under a production reproduction (#887) that gave its deadline, its attempt accounting and its terminalization an evidence base; the consumer half has none yet.
-Its shape is not a copy either: a subscribe carries `flow_on_subscribe_ack` / `flow_on_subscribe_ack_request` alongside the waiter request, and the terminal disposition goes through `fail_consumer_subscribe_with_broker_error` and the `terminal_failure` marker rather than a slot removal, so the "which request is current" predicate and the expiry's effect both need deciding on their own.
-Java covers both with `operationTimeout` applied to every pending request.
-ADR-0125's `pending_producer_open_deadline` / `expire_pending_producer_open` pair is the template: one predicate shared by `poll_timeout` and `handle_timeout`, and an expiry that feeds the ADR-0080 legs the `CommandError` arm already owns.
-Since [ADR-0157](../specs/adr/0157-reattach-established-handles-until-closed-and-rehome-on-ownership-move.md) an established consumer re-attaches until closed, so a lost resubscribe reply is no longer cut short by the retry budget either: the consumer waits for a transport reset, which makes this gap more visible than before.
-The expiry would now feed the ADR-0157 policy point, as ADR-0125's producer expiry does.
 
 ## 22. Memory reservations of publishes the broker will never answer
 
@@ -197,8 +187,54 @@ It needs its own design (what to hold, how the deadline is re-armed on re-attach
 The old broker may still process the expired open late and register the producer, and nothing closes that registration: the client has already moved the handle and ignores the late reply.
 The registration holds the producer name on the old broker until that broker drops the connection or unloads the topic again.
 
+The consumer twin has the same shape since [ADR-0158](../specs/adr/0158-bound-a-pending-consumer-subscribe-by-operation-timeout.md) bounded a pending re-attach `CommandSubscribe`: an expired subscribe that the leg then re-homes may still be processed late by the old broker, which then holds the subscription's consumer registration (and, for an Exclusive subscription, the one consumer slot) until it drops the connection or unloads the topic again.
+
+A second consequence is specific to the consumer: when the expiry terminalizes the consumer (the opt-in `established_reattach_limit`, or a scalable `segment://` child's bounded budget), nothing sends a `CommandCloseConsumer` for the expired request either.
+Java does: in apache/pulsar `ConsumerImpl.connectionOpened` (`ConsumerImpl.java` at commit `30218fc0f781ce1ea7bd5e84c1d6a56ba868b3c7`, lines 1154-1161), a subscribe that fails with a `PulsarClientException.TimeoutException` sends a best-effort `Commands.newCloseConsumer(consumerId, …)` on the same connection "in case it was indeed created, otherwise it might prevent new create consumer operation".
+
 **Why it stays open.** It needs the old broker to process an open it never answered in time and to keep serving the topic, which a single-broker fixture cannot produce, and it has no reproduction yet.
-The fix shape is the one [ADR-0100](../specs/adr/0100-close-cancelled-producer-open-before-retry.md) gave a cancelled first open: a best-effort `CommandCloseProducer` on the old connection for the expired request's producer id.
+The fix shape is the one [ADR-0100](../specs/adr/0100-close-cancelled-producer-open-before-retry.md) gave a cancelled first open and Java gives a timed-out subscribe: a best-effort `CommandCloseProducer` (or `CommandCloseConsumer`) on the old connection for the expired request's handle id.
+After a close naming an assigned broker the first retry leg is immediate, which would put that close directly before a re-subscribe of the same consumer id on the same connection, an ordering to measure against a broker before adopting it.
+
+## 35. A zero-queue consumer's connection-owned post-seek re-subscribe has no deadline
+
+**Gap.** `Connection::reattach_after_unowned_seek`, the connection-owned post-seek re-subscribe, re-attaches a consumer through `SubscribeAckAction::ReleaseFlow` in two situations: a forgotten seek (the awaiting future was dropped, and the seek's `Success`, or the hand-off after a `Success` the continuation never took, re-attaches it), and a rejected or timed-out seek, awaited or forgotten, that found the consumer torn down (`SeekRejection::ConsumerLost`, reached from the `CommandError` arm and from `expire_pending_seek` after a mid-seek `CommandCloseConsumer` dropped `seek_rollback`).
+For a `receiver_queue_size == 0` consumer it then withdraws the flow release, because `CommandFlow` for zero permits is a protocol error, and that clears `flow_on_subscribe_ack` and its request id.
+Those two fields are the token by which a subscribe generation is current (`consumer_subscribe_retry_is_current`), so [ADR-0158](../specs/adr/0158-bound-a-pending-consumer-subscribe-by-operation-timeout.md)'s `pending_consumer_subscribe_deadline` finds this one re-subscribe not current and arms nothing for it.
+A broker that never answers it leaves the consumer unattached until the next broker close of that consumer (the cleared flag no longer refuses it) or the next reconnect rebuild.
+
+**Why it stays open.** It needs a zero-queue consumer, a seek that was forgotten or that failed with its consumer torn down, and a broker that then stays silent.
+Closing it means giving the subscribe generation a liveness token that does not depend on the flow flag, which touches `consumer_subscribe_retry_is_current` and every retry leg that reads it, so it wants its own ADR-0024 layers.
+
+## 36. The producer open deadline keeps the stale `last_activity` baseline
+
+**Gap.** [ADR-0125](../specs/adr/0125-deadline-on-a-pending-producer-open.md) measures a pending re-attach `CommandProducer` deadline from `last_activity` at the emit (`PendingRequestKind::ProducerOpen { enqueued_at: self.last_activity }`).
+`last_activity` moves only on a decoded frame or a keepalive ping, so on a connection that has been quiet it is as old as the quiet.
+A producer retry leg runs the owner lookup on one connection and re-issues on the owner's, which can have been quiet since the close that started the episode.
+When `operation_timeout` is shorter than the leg's back-off, the re-issued `CommandProducer` can therefore be expired in the first tick after it is sent, before the broker can answer it; each answer is then a late reply and the producer spends an attempt per leg.
+[ADR-0158](../specs/adr/0158-bound-a-pending-consumer-subscribe-by-operation-timeout.md) measured the same shape on the consumer (a spurious fourth `CommandSubscribe`, `left: 4, right: 3`) and fixed it by stamping the request on the first `handle_timeout` tick after its emit.
+The producer retry legs are read from the code to be symmetrical (`driver.rs` hands both `DriverRetry::Producer` and `DriverRetry::Consumer` to the same lookup-then-re-issue path); the producer livelock has not been reproduced at runtime.
+
+**Why it stays open.** The change is small and mechanical, the same unstamped state, the same immediate `poll_timeout` wake and the same stamping pass in `handle_timeout`, but it changes the baseline every ADR-0125 test pins, so it wants its own changeset and the ADR-0024 layers, including a producer twin of `consumer_resubscribe_after_a_backoff_longer_than_the_operation_timeout_re_attaches` that is seen red first.
+Do not start it before that red test exists.
+
+The twin's expiry log is the same shape: `expire_pending_producer_open` logs an unconditional `WARN` per expiry, which with the default unbounded retry is one record per producer per `operation_timeout` against a silent broker, and the driver's retry leg then logs its own `WARN` on every escalation.
+[ADR-0158](../specs/adr/0158-bound-a-pending-consumer-subscribe-by-operation-timeout.md) logs the consumer expiry at `DEBUG` and leaves the `WARN` to the leg (ADR-0054's single-owner rule); the producer expiry should take the same change when this item is done.
+
+A small optimisation can ride along: `poll_timeout` and `handle_timeout` now walk `pending_requests` once per kind (producer open, consumer subscribe, seek), and the consumer subscribe adds a stamping pass in `handle_timeout`.
+Folding the walks into one loop that classifies each request once would remove the extra passes; ADR-0158 accepts them and does not restructure.
+
+## 37. Two residuals around the consumer retry leg
+
+**Gap.** Both are read from the code and not reproduced.
+
+- **A retry leg armed during a seek in flight.** `Connection::retry_consumer_subscribe_inner` checks only that the consumer is not `closed`; `emit_in_place_consumer_resubscribe` additionally refuses a consumer that is mid-seek, because the seek's own re-subscribe owns the re-attach.
+  An expiry of a pending subscribe ([ADR-0158](../specs/adr/0158-bound-a-pending-consumer-subscribe-by-operation-timeout.md)), or a retryable `CommandError` for it, that arrives while a seek is in flight therefore arms a leg that re-emits the subscribe regardless of `pending_seek`.
+- **The sweep after `mark_disconnected`.** `Connection::handle_timeout` fails the connection on a second unanswered keepalive (`mark_disconnected`) and then continues into the deadline sweeps in the same call, so a subscribe that expires in that tick arms a leg, spends an attempt and raises `SubscribeFailedTransient` for a session the same call has just failed.
+  The supervisor's reset then rebuilds every consumer anyway, so the cost is one wasted, accounted attempt, not a wedge.
+
+**Why they stay open.** Neither wedges a consumer, and the first needs a seek issued while a re-attach is pending, which the seek paths mostly prevent.
+Closing them is a one-line guard each (`pending_seek` in the retry inner, an early return after the keepalive escalation) plus a test that is seen red first, which is a change of its own under ADR-0024.
 
 ## Notes on this file
 
@@ -209,5 +245,5 @@ The expected churn:
 2. Agent team picks up the `/goal …` block in a fresh session.
 3. PR merges → entry removed (the ADR / docs file carries the post-implementation reference); partially-closed items are trimmed to their remaining residual.
 
-§11 closed with [ADR-0120](../specs/adr/0120-assignment-driven-m1-hardened-stream-consumer.md), which exposed the owned façade constructor on both engines. §1 closed with [ADR-0093](../specs/adr/0093-pip-460-upstream-wire-surface.md), which migrated PIP-460 onto the upstream wire surface and added real-broker e2e coverage; §8 closed with [ADR-0091](../specs/adr/0091-broker-authority-default-port-unification.md), §10 with [ADR-0092](../specs/adr/0092-enforce-sim-coverage-and-gate-every-pull-request.md), §12 was partially closed by [ADR-0120](../specs/adr/0120-assignment-driven-m1-hardened-stream-consumer.md), §14 closed with [ADR-0118](../specs/adr/0118-isolate-sim-coverage-current-pass-artifacts.md) and [ADR-0120](../specs/adr/0120-assignment-driven-m1-hardened-stream-consumer.md), and §15 closed with [ADR-0119](../specs/adr/0119-use-tokio-time-for-driver-write-deadlines.md). §13 closed with `e93deee`, which woke the scalable waiters on disconnect in both engines.
+§11 closed with [ADR-0120](../specs/adr/0120-assignment-driven-m1-hardened-stream-consumer.md), which exposed the owned façade constructor on both engines. §1 closed with [ADR-0093](../specs/adr/0093-pip-460-upstream-wire-surface.md), which migrated PIP-460 onto the upstream wire surface and added real-broker e2e coverage; §8 closed with [ADR-0091](../specs/adr/0091-broker-authority-default-port-unification.md), §10 with [ADR-0092](../specs/adr/0092-enforce-sim-coverage-and-gate-every-pull-request.md), §12 was partially closed by [ADR-0120](../specs/adr/0120-assignment-driven-m1-hardened-stream-consumer.md), §14 closed with [ADR-0118](../specs/adr/0118-isolate-sim-coverage-current-pass-artifacts.md) and [ADR-0120](../specs/adr/0120-assignment-driven-m1-hardened-stream-consumer.md), and §15 closed with [ADR-0119](../specs/adr/0119-use-tokio-time-for-driver-write-deadlines.md). §13 closed with `e93deee`, which woke the scalable waiters on disconnect in both engines. §20 closed with [ADR-0158](../specs/adr/0158-bound-a-pending-consumer-subscribe-by-operation-timeout.md), which gave a pending re-attach `CommandSubscribe` the same `operation_timeout` deadline ADR-0125 gave a `CommandProducer`.
 Numbering is stable, not contiguous: closed items are removed and their number is retired rather than reused, so a `§N` reference in a commit, ADR, or code comment keeps pointing at the same item forever.

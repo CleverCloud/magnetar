@@ -41,9 +41,9 @@ env:
 # Cloud (label `clever-magnetar`): a fixed pool, one job per machine at a
 # time, so a job waits for a free machine instead of failing. `deny` (a Docker
 # action) and the Pulsar e2e jobs (Docker Compose) stay on GitHub-hosted
-# runners, and so do `test`, whose build needs more disk than a pool machine
-# has, and the nightly seed sweep, whose 128 jobs would hold the pool for
-# hours. `xtask-gates.yml` follows the same rules.
+# runners, and so do `test` and `check-sim-coverage`, whose builds need more
+# disk than a pool machine has, and the nightly seed sweep, whose 128 jobs
+# would hold the pool for hours. `xtask-gates.yml` follows the same rules.
 #   - A pull request from a fork keeps a GitHub-hosted runner: the self-hosted
 #     machines are not recreated between two jobs.
 #   - A job there has no `sudo` and the image already carries the system
@@ -535,7 +535,12 @@ jobs:
     # and fakes are compiled and hard-gated through the differential aggregate
     # suites. The older 30/60/10 measurement predates that closure expansion
     # and is not used to characterize the current job.
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-26.04' || 'clever-magnetar' }}
+    #
+    # Stays on a GitHub-hosted runner: the two instrumented all-feature builds
+    # fill the disk of a Clever Cloud runner (`No space left on device` under
+    # two minutes into the first pull request that had production lines to
+    # measure).
+    runs-on: ubuntu-26.04
     # 180 to match the two comparable `--all-features` jobs (`test` above,
     # `crypto-matrix` in xtask-gates.yml) rather than the 90 the scheduled
     # copy budgets. That 90 was only ever binding on a `workflow_dispatch`
