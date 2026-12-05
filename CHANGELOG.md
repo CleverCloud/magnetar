@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **A broker close that names a new owner now logs at `WARN` instead of `DEBUG` when an established consumer is re-subscribed in place** ([#936](https://github.com/CleverCloud/magnetar/issues/936), [ADR-0158](specs/adr/0158-bound-a-pending-consumer-subscribe-by-operation-timeout.md)).
+  The log line carries the consumer handle, topic, subscription, request id and the assigned URL, so an Extensible-Load-Manager unload leaves a trace.
+  The routine URL-less same-broker close keeps its `DEBUG`, and a close whose in-place re-subscribe is refused now logs a `DEBUG` of its own.
+  A log-level change only: no behaviour or public API changes.
+
+### Fixed
+
+- **An established consumer whose re-subscribe the broker never answers no longer stays silent for the life of the connection** ([#936](https://github.com/CleverCloud/magnetar/issues/936), [ADR-0158](specs/adr/0158-bound-a-pending-consumer-subscribe-by-operation-timeout.md)).
+  A `CommandSubscribe` sent to re-attach a consumer that had attached before (a `CommandCloseConsumer` naming an assigned broker, as an Extensible-Load-Manager unload sends, a same-broker close, a reconnect rebuild, a retry or the re-subscribe that follows a seek) had no deadline.
+  If the broker never answered it, `receive()` waited forever with no error and every later broker close left the consumer detached, until the transport dropped.
+  The request now expires `operation_timeout` after the first connection tick that follows its emit, on the injected clock, and goes through the same re-attach policy as a `CommandError`: one more retry leg and a `SubscribeFailedTransient`, and a terminal `Terminated` only under the opt-in `established_reattach_limit` (or for a scalable `segment://` child, which keeps its bounded retry budget).
+  A reply that arrives for an expired request is ignored.
+  An expiry logs at `DEBUG`: the retry leg that follows owns the `WARN`, once on the first failure, on every power-of-two attempt and on every change of broker code, so a broker that stays silent does not add a `WARN` per consumer per `operation_timeout`.
+  A first subscribe is unchanged: the client's open loop already bounds it.
+  One re-attach stays unbounded: the connection-owned post-seek re-subscribe (a forgotten seek, or a rejected or timed-out seek that found the consumer torn down) of a zero-queue consumer, which is tracked in `docs/follow-ups.md` §35.
+  No public API changed: the fix adds only private items to `magnetar-proto` and updates documentation on two public items (`ConnectionConfig::operation_timeout` and `ReattachFailureSource::OpenTimeout`), so it is a patch release.
+
 ## [2.2.0] - 2026-12-02
 
 ### Upgrading from 2.1

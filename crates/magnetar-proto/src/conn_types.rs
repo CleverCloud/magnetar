@@ -211,10 +211,31 @@ pub struct ConnectionConfig {
     /// also the deadline on a pending `CommandSeek`, awaited or forgotten, measured from the
     /// instant the seek was issued: a seek the broker never answers fails with
     /// `code=-1, "seek timeout"` and the consumer is recovered as after a rejected seek.
+    /// Since [ADR-0158](../../specs/adr/0158-bound-a-pending-consumer-subscribe-by-operation-timeout.md)
+    /// it is also the deadline on a pending re-attach `CommandSubscribe` of a consumer that has
+    /// attached at least once — the consumer twin of the producer open above: the in-place
+    /// re-subscribe after a broker close (PIP-307's, naming an assigned broker, and the URL-less
+    /// same-broker one), a reconnect rebuild, a retry re-issue or a seek's re-subscribe.
+    /// It is measured from the first connection tick after the request was emitted, not from
+    /// the last decoded frame, so a re-issue after a long back-off is never expired before the
+    /// broker can answer it. A subscribe the broker never answers expires with `code=-1,
+    /// "consumer subscribe timeout"` and is one more established re-attach failure
+    /// ([ADR-0157](../../specs/adr/0157-reattach-established-handles-until-closed-and-rehome-on-ownership-move.md)):
+    /// it re-issues, and terminalizes the consumer only under the opt-in
+    /// `established_reattach_limit` or for a scalable segment child's bounded
+    /// [`OperationRetryConfig`](crate::OperationRetryConfig), instead of leaving a parked
+    /// `receive()` and every later broker close without a re-subscribe (issue #936). A first
+    /// subscribe is excluded for the reason a first attachment is.
+    /// One re-attach is not covered: the connection-owned post-seek re-subscribe (a forgotten
+    /// seek, or a rejected or timed-out seek that found the consumer torn down) of a consumer
+    /// whose `receiver_queue_size` is zero, because withdrawing its flow release also clears the
+    /// token that marks a subscribe generation current. A broker that never answers it leaves
+    /// that consumer unattached until its next broker close or the next reconnect.
     /// ([ADR-0052](../../specs/adr/0052-initial-connect-timeout-retry.md),
     /// [ADR-0080](../../specs/adr/0080-configurable-operation-retry-policy.md),
     /// [ADR-0125](../../specs/adr/0125-deadline-on-a-pending-producer-open.md),
-    /// [ADR-0153](../../specs/adr/0153-bound-a-pending-seek-by-operation-timeout.md))
+    /// [ADR-0153](../../specs/adr/0153-bound-a-pending-seek-by-operation-timeout.md),
+    /// [ADR-0158](../../specs/adr/0158-bound-a-pending-consumer-subscribe-by-operation-timeout.md))
     pub operation_timeout: Duration,
     /// Per-attempt timeout for the *initial* TCP/TLS dial. A dial that does not
     /// complete within this budget is abandoned and retried (see
@@ -1287,8 +1308,8 @@ pub enum ReattachFailureSource {
     /// The broker answered the re-attach `CommandProducer` / `CommandSubscribe` with a
     /// `CommandError`.
     OpenError,
-    /// The re-attach `CommandProducer` was not answered within `operation_timeout`
-    /// (ADR-0125).
+    /// The re-attach `CommandProducer` (ADR-0125) or `CommandSubscribe` (ADR-0158) was not
+    /// answered within `operation_timeout`.
     OpenTimeout,
     /// The retry leg's lookup or routing step failed. The running leg owns the next
     /// attempt, so a `Retry` pushes nothing.

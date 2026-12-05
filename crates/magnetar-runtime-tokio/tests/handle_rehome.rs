@@ -34,6 +34,13 @@ use tokio::sync::Notify;
 mod common;
 use common::HANG_GUARD;
 
+/// Bound of a receive that waits on a re-attach, so a re-attach that never completes fails in
+/// seconds rather than after `HANG_GUARD`.
+const RECEIVE_GUARD: Duration = Duration::from_secs(20);
+
+/// How late a slow re-subscribe is answered (`World::slow_resubscribes`).
+const SLOW_REPLY: Duration = Duration::from_millis(100);
+
 /// Broker index of the bootstrap broker.
 const A: usize = 0;
 /// Broker index of the second broker.
@@ -75,6 +82,14 @@ struct World {
     hold_producers_on_b: AtomicBool,
     /// The owner rejects this many re-attaching `CommandProducer`s / re-`CommandSubscribe`s.
     owner_rejects: AtomicUsize,
+    /// The next this many re-`CommandSubscribe`s of an already subscribed consumer are left
+    /// unanswered by whichever broker receives them: a broker that accepts the frame and
+    /// never replies (#936).
+    silent_resubscribes: AtomicUsize,
+    /// The next this many answered re-`CommandSubscribe`s are answered after [`SLOW_REPLY`]:
+    /// a broker that answers, but later than the retry leg's timer resolution, which a loopback
+    /// answer otherwise always beats (#936).
+    slow_resubscribes: AtomicUsize,
     /// Messages a broker pushes on a consumer's first `CommandFlow` of a session; the first
     /// such flow takes them all.
     push_on_first_flow: AtomicUsize,
@@ -117,22 +132,31 @@ impl World {
     }
 
     fn take_owner_reject(&self) -> bool {
-        // A compare-exchange loop rather than `fetch_update`, which newer toolchains
-        // deprecate in favour of `try_update` (not available at the 1.95 MSRV).
-        let mut remaining = self.owner_rejects.load(Ordering::SeqCst);
-        while remaining > 0 {
-            match self.owner_rejects.compare_exchange(
-                remaining,
-                remaining - 1,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => return true,
-                Err(current) => remaining = current,
-            }
-        }
-        false
+        take_one(&self.owner_rejects)
     }
+
+    fn take_silent_resubscribe(&self) -> bool {
+        take_one(&self.silent_resubscribes)
+    }
+
+    fn take_slow_resubscribe(&self) -> bool {
+        take_one(&self.slow_resubscribes)
+    }
+}
+
+/// Take one unit of a budget, if any is left. A compare-exchange loop rather than
+/// `fetch_update`, which newer toolchains deprecate in favour of `try_update` (not available
+/// at the 1.95 MSRV).
+fn take_one(budget: &AtomicUsize) -> bool {
+    let mut remaining = budget.load(Ordering::SeqCst);
+    while remaining > 0 {
+        match budget.compare_exchange(remaining, remaining - 1, Ordering::SeqCst, Ordering::SeqCst)
+        {
+            Ok(_) => return true,
+            Err(current) => remaining = current,
+        }
+    }
+    false
 }
 
 fn emit(out: &mut BytesMut, command: &pb::BaseCommand) {
@@ -206,6 +230,8 @@ struct Session {
     proxy_to: Option<String>,
     live_producers: HashSet<u64>,
     flowed: HashSet<u64>,
+    /// Hold the pending output back this long before writing it (a slow answer).
+    reply_delay: Option<Duration>,
 }
 
 fn answer(
@@ -380,9 +406,24 @@ fn answer(
                 .iter()
                 .any(|s| s.kind == "subscribe" && s.id == subscribe.consumer_id);
             record("subscribe", subscribe.consumer_id, None, None);
-            if broker != owner || (resubscribe && world.take_owner_reject()) {
+            if resubscribe && world.take_silent_resubscribe() {
+                return;
+            }
+            let serves = match &proxied_owner {
+                // The client names the backend as `host:port`, scheme stripped.
+                Some(proxied) => {
+                    session.proxy_to.as_deref() == Some(proxied.trim_start_matches("pulsar://"))
+                }
+                None => broker == owner,
+            };
+            if !serves || (resubscribe && world.take_owner_reject()) {
                 emit_error(out, subscribe.request_id);
             } else {
+                // A (re-)subscribed consumer holds no permits: its next flow is its first.
+                session.flowed.remove(&subscribe.consumer_id);
+                if resubscribe && world.take_slow_resubscribe() {
+                    session.reply_delay = Some(SLOW_REPLY);
+                }
                 emit_success(out, subscribe.request_id);
             }
         }
@@ -481,6 +522,9 @@ async fn run_session(mut stream: tokio::net::TcpStream, world: Arc<World>, broke
             }
             out.extend_from_slice(&frame);
         }
+        if let Some(delay) = session.reply_delay.take() {
+            tokio::time::sleep(delay).await;
+        }
         if !out.is_empty() {
             if stream.write_all(&out).await.is_err() || stream.flush().await.is_err() {
                 return;
@@ -543,14 +587,30 @@ fn policy(initial_ms: u64, max_ms: u64) -> OperationRetryConfig {
     }
 }
 
+async fn connect_with(world: &World, config: ConnectionConfig) -> Client {
+    tokio::time::timeout(HANG_GUARD, Client::connect(&world.url(A), config))
+        .await
+        .expect("connect did not time out")
+        .expect("connect ok")
+}
+
 async fn connect(world: &World, retry: OperationRetryConfig) -> Client {
-    tokio::time::timeout(
-        HANG_GUARD,
-        Client::connect(&world.url(A), ConnectionConfig::default()),
+    connect_with(world, ConnectionConfig::default())
+        .await
+        .with_operation_retry(retry)
+}
+
+/// A client whose requests expire after one second, shorter than any retry back-off a test
+/// below sets, so a re-attach request that is not answered expires within the test's budget.
+async fn connect_deadline(world: &World, retry: OperationRetryConfig) -> Client {
+    connect_with(
+        world,
+        ConnectionConfig {
+            operation_timeout: Duration::from_secs(1),
+            ..ConnectionConfig::default()
+        },
     )
     .await
-    .expect("connect did not time out")
-    .expect("connect ok")
     .with_operation_retry(retry)
 }
 
@@ -614,13 +674,13 @@ fn close_producer(producer_id: u64, assigned: Option<String>) -> pb::BaseCommand
     }
 }
 
-fn close_consumer(consumer_id: u64) -> pb::BaseCommand {
+fn close_consumer(consumer_id: u64, assigned: Option<String>) -> pb::BaseCommand {
     pb::BaseCommand {
         r#type: pb::base_command::Type::CloseConsumer as i32,
         close_consumer: Some(pb::CommandCloseConsumer {
             consumer_id,
             request_id: 0,
-            assigned_broker_service_url: None,
+            assigned_broker_service_url: assigned,
             assigned_broker_service_url_tls: None,
         }),
         ..Default::default()
@@ -875,7 +935,7 @@ async fn consumer_rehomes_and_keeps_its_receive_queue() {
     let id = consumer.handle().0;
 
     world.owner.store(B, Ordering::SeqCst);
-    world.inject(A, &close_consumer(id));
+    world.inject(A, &close_consumer(id, None));
     wait_for(|| !world.seen(B, "subscribe").is_empty()).await;
     wait_for(|| consumer.state() == HandleState::Ready).await;
 
@@ -899,6 +959,194 @@ async fn consumer_rehomes_and_keeps_its_receive_queue() {
     client.close().await;
 }
 
+/// An ESTABLISHED consumer whose broker closes it naming the new owner (PIP-307's graceful
+/// unload, `assigned_broker_service_url = Some(url)`) is re-subscribed in place first.
+/// The old broker, no longer the owner, rejects that re-subscribe with a retryable
+/// `ServiceNotReady`, the retry lookup names broker B, and the consumer is re-homed there
+/// instead of staying detached (#936): B's re-subscribe grants the initial flow, so the
+/// consumer receives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn consumer_resubscribe_rejected_after_an_assigned_url_close_rehomes_and_receives() {
+    let world = two_brokers().await;
+    let client = connect(&world, policy(5, 20)).await;
+    let consumer = subscribe(
+        &client,
+        "persistent://public/default/rehome-consumer-assigned",
+    )
+    .await;
+    wait_for(|| world.seen(A, "flow").len() == 1).await;
+    let id = consumer.handle().0;
+
+    world.push_on_first_flow.store(1, Ordering::SeqCst);
+    world.owner.store(B, Ordering::SeqCst);
+    world.inject(A, &close_consumer(id, Some(world.url(B))));
+    wait_for(|| !world.seen(B, "subscribe").is_empty()).await;
+    let message = tokio::time::timeout(HANG_GUARD, consumer.receive())
+        .await
+        .expect("receive did not time out")
+        .expect("the consumer receives on the new owner");
+    assert_eq!(&message.payload[..], b"queued-0");
+    assert_eq!(
+        world.seen(A, "subscribe").len(),
+        2,
+        "the initial subscribe and the rejected in-place re-subscribe"
+    );
+    assert_eq!(world.seen(B, "subscribe").len(), 1);
+    assert_eq!(world.seen(B, "subscribe")[0].id, id);
+    assert_eq!(world.seen(A, "flow").len(), 1, "no grant on the old owner");
+    assert_eq!(
+        world.seen(B, "flow").len(),
+        1,
+        "one initial window, granted by the new owner's re-subscribe"
+    );
+    assert_eq!(consumer.state(), HandleState::Ready);
+    client.close().await;
+}
+
+/// #936 — the deadline of a re-issued consumer subscribe starts when the request is sent, not at
+/// the last frame the connection decoded. The consumer lives on broker B (lookups go through
+/// A), the back-off of the retry leg (1.2 s at least) is longer than `operation_timeout`
+/// (1 s), and B decodes nothing in between, so a deadline measured from the connection's
+/// last activity had already passed when each re-issued `CommandSubscribe` was sent: the
+/// request was expired before the broker could answer it, and the consumer never came back.
+/// The first re-subscribe is left unanswered and so expires into a second leg; the second is
+/// answered 100 ms after it is sent, later than a zero-length timer fires (which an immediate
+/// loopback answer would beat), and the consumer receives. A request that was expired before
+/// its answer arrived shows as a fourth `CommandSubscribe`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn consumer_resubscribe_after_a_backoff_longer_than_the_operation_timeout_re_attaches() {
+    let world = two_brokers().await;
+    world.owner.store(B, Ordering::SeqCst);
+    let client = connect_deadline(&world, policy(1500, 1500)).await;
+    let consumer = subscribe(
+        &client,
+        "persistent://public/default/rehome-consumer-slow-backoff",
+    )
+    .await;
+    wait_for(|| world.seen(B, "flow").len() == 1).await;
+    let id = consumer.handle().0;
+
+    world.silent_resubscribes.store(1, Ordering::SeqCst);
+    world.slow_resubscribes.store(1, Ordering::SeqCst);
+    world.push_on_first_flow.store(1, Ordering::SeqCst);
+    world.inject(B, &close_consumer(id, None));
+    let message = tokio::time::timeout(RECEIVE_GUARD, consumer.receive())
+        .await
+        .expect(
+            "receive did not time out: the re-issued subscribe was expired before it was answered",
+        )
+        .expect("the consumer re-attaches and receives");
+    assert_eq!(&message.payload[..], b"queued-0");
+    assert_eq!(
+        world.seen(B, "subscribe").len(),
+        3,
+        "the initial subscribe, the unanswered re-subscribe, and the answered one: an answer that arrives within operation_timeout of its request is never expired first"
+    );
+    assert_eq!(
+        world.seen(B, "flow").len(),
+        2,
+        "the initial window, then one grant by the answered re-subscribe"
+    );
+    assert_eq!(consumer.state(), HandleState::Ready);
+    client.close().await;
+}
+
+/// #936 — the old owner accepts the in-place re-subscribe that follows an assigned-URL close
+/// and never answers it: the deadline expires it into a retry leg, the lookup names broker
+/// B, and the consumer is re-homed there and receives (the silent twin of
+/// `consumer_resubscribe_rejected_after_an_assigned_url_close_rehomes_and_receives`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn consumer_resubscribe_unanswered_after_an_assigned_url_close_rehomes_and_receives() {
+    let world = two_brokers().await;
+    let client = connect_deadline(&world, policy(5, 20)).await;
+    let consumer = subscribe(
+        &client,
+        "persistent://public/default/rehome-consumer-silent-owner",
+    )
+    .await;
+    wait_for(|| world.seen(A, "flow").len() == 1).await;
+    let id = consumer.handle().0;
+
+    world.push_on_first_flow.store(1, Ordering::SeqCst);
+    world.silent_resubscribes.store(1, Ordering::SeqCst);
+    world.owner.store(B, Ordering::SeqCst);
+    world.inject(A, &close_consumer(id, Some(world.url(B))));
+    let message = tokio::time::timeout(RECEIVE_GUARD, consumer.receive())
+        .await
+        .expect("receive did not time out")
+        .expect("the consumer receives on the new owner");
+    assert_eq!(&message.payload[..], b"queued-0");
+    assert_eq!(
+        world.seen(A, "subscribe").len(),
+        2,
+        "the initial subscribe and the unanswered in-place re-subscribe"
+    );
+    assert_eq!(world.seen(B, "subscribe").len(), 1);
+    assert_eq!(world.seen(B, "subscribe")[0].id, id);
+    assert_eq!(world.seen(A, "flow").len(), 1, "no grant on the old owner");
+    assert_eq!(
+        world.seen(B, "flow").len(),
+        1,
+        "one initial window, granted by the new owner's re-subscribe"
+    );
+    assert_eq!(consumer.state(), HandleState::Ready);
+    client.close().await;
+}
+
+/// Behind a Pulsar proxy a `Some(url)` close of an established consumer is rejected in place
+/// by the old backend's proxy connection, and the retry lookup names the other backend: the
+/// consumer is re-homed onto the proxy connection for the new backend (#936), the mirror of
+/// `producer_rehomes_between_proxied_brokers`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn consumer_rehomes_between_proxied_brokers_after_an_assigned_url_close() {
+    let world = two_brokers().await;
+    *world.proxied_owner.lock() = Some("pulsar://broker-x:6650".to_owned());
+    let client = connect(&world, policy(5, 20)).await;
+    let consumer = subscribe(
+        &client,
+        "persistent://public/default/rehome-consumer-proxied",
+    )
+    .await;
+    wait_for(|| world.seen(A, "flow").len() == 1).await;
+    assert_eq!(
+        world.accepts[A].load(Ordering::SeqCst),
+        2,
+        "bootstrap + proxy to x"
+    );
+    let id = consumer.handle().0;
+
+    world.push_on_first_flow.store(1, Ordering::SeqCst);
+    *world.proxied_owner.lock() = Some("pulsar://broker-y:6650".to_owned());
+    world.inject(
+        A,
+        &close_consumer(id, Some("pulsar://broker-y:6650".to_owned())),
+    );
+    let message = tokio::time::timeout(HANG_GUARD, consumer.receive())
+        .await
+        .expect("receive did not time out")
+        .expect("the consumer receives through the proxy connection for y");
+    assert_eq!(&message.payload[..], b"queued-0");
+    assert_eq!(
+        world.accepts[A].load(Ordering::SeqCst),
+        3,
+        "a proxy connection to y"
+    );
+    let subscribes: Vec<Seen> = world
+        .seen(A, "subscribe")
+        .into_iter()
+        .filter(|s| s.id == id)
+        .collect();
+    assert_eq!(subscribes.first().map(|s| s.session), Some(1));
+    assert_eq!(
+        subscribes.last().map(|s| s.session),
+        Some(2),
+        "re-homed: {subscribes:?}"
+    );
+    assert_eq!(world.accepts[B].load(Ordering::SeqCst), 0);
+    assert_eq!(consumer.state(), HandleState::Ready);
+    client.close().await;
+}
+
 /// An acknowledgement still awaiting the old broker's receipt when the consumer moves cannot
 /// be answered any more: it fails at once instead of waiting for a timeout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -914,7 +1162,7 @@ async fn consumer_rehome_fails_inflight_receipt_ack_fast() {
 
     world.owner.store(B, Ordering::SeqCst);
     world.blackhole_acks.store(true, Ordering::SeqCst);
-    world.inject(A, &close_consumer(consumer.handle().0));
+    world.inject(A, &close_consumer(consumer.handle().0, None));
     wait_for(|| world.seen(A, "subscribe").len() == 2).await;
     // Detached on A, its re-subscribe rejected: the ack is staged there and never answered.
     let ack = consumer.ack(message.message_id);
