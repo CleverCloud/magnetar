@@ -18,17 +18,18 @@
 //! engines react identically: same suppressed close event, same fresh
 //! `CommandSubscribe`, same zeroed permits, same deferred-then-re-armed flow.
 //!
-//! For contrast the test also drives the `Some(url)` (PIP-188 topic migration)
-//! case, which MUST keep surfacing `ConsumerClosedByBroker` and must NOT
-//! re-subscribe in place — both engines, identically.
+//! For contrast the test also drives the `Some(url)` (PIP-307 graceful unload on an
+//! Extensible-Load-Manager cluster; PIP-188 topic migration is the separate
+//! `CommandTopicMigrated`) case.
+//! Since issue #935 an ESTABLISHED consumer re-subscribes in place for it too, exactly like
+//! `url = None`; only a PROVISIONAL consumer (initial subscribe in flight) keeps surfacing
+//! `ConsumerClosedByBroker` and does not re-subscribe — both engines, identically
+//! (`assigned_url_close_of_a_provisional_consumer_surfaces_the_event_identically`).
 //!
-//! Issue #346 extension: an ack issued just before the close is now part of
-//! the observable reaction. In the same-broker (`url = None`) case the close
-//! handler's orphan sweep must fail that ack immediately
-//! (`code=-1, "ack orphaned by broker consumer close"`) on both engines
-//! identically; in the PIP-188 migration case (`url = Some`) the ack is left
-//! pending (the generic `ack_response_timeout` backstop, not this sweep,
-//! eventually reaps it) — also identically on both engines.
+//! Issue #346 extension: an ack issued just before the close is part of the observable
+//! reaction. For an ESTABLISHED consumer the close handler's orphan sweep must fail that ack
+//! immediately (`code=-1, "ack orphaned by broker consumer close"`) on both engines
+//! identically, whether the close names an assigned broker (since issue #935) or not.
 
 use std::time::Instant;
 
@@ -63,8 +64,7 @@ struct Reaction {
     /// Issue #346: outcome of an ack issued immediately before the close,
     /// read right after the close is handled (before the re-subscribe ack).
     /// `Some((code, message))` when the close's orphan sweep resolved it
-    /// synchronously; `None` when it is still pending (the PIP-188 migration
-    /// branch, which the sweep does not touch).
+    /// synchronously; `None` when it is still pending.
     ack_outcome_after_close: Option<(i32, String)>,
 }
 
@@ -85,7 +85,8 @@ fn handshake_response_bytes() -> BytesMut {
 }
 
 /// Broker-initiated `CommandCloseConsumer` for `handle`. `url = None` is a
-/// same-broker bundle reassignment; `Some(_)` is a PIP-188 topic migration.
+/// same-broker bundle reassignment; `Some(_)` is a PIP-307 graceful unload that names the
+/// broker now owning the topic (PIP-188 topic migration is `CommandTopicMigrated`).
 fn close_consumer_frame(handle: ConsumerHandle, url: Option<String>) -> BytesMut {
     let cmd = pb::BaseCommand {
         r#type: pb::base_command::Type::CloseConsumer as i32,
@@ -299,7 +300,7 @@ fn same_broker_close_resubscribe_event_streams_agree() {
 }
 
 /// Issue #935 (ADR-0157): an assigned broker URL on the close — the Extensible-Load-Manager
-/// shape of a plain unload, and PIP-188's — no longer leaves an ESTABLISHED consumer detached
+/// shape of a plain unload (PIP-307) — no longer leaves an ESTABLISHED consumer detached
 /// behind a `ConsumerClosedByBroker` event no driver reads. It re-subscribes in place exactly
 /// like `url = None`, orphan sweep included, identically on both engines; a rejection there
 /// feeds the established re-attach policy.
@@ -405,6 +406,39 @@ fn run_reattach_in_flight(conn: &mut Connection, t0: Instant) -> Refusal {
     }
 }
 
+/// A PROVISIONAL consumer — its initial subscribe still in flight, never answered — closed by
+/// the broker with an assigned URL (PIP-307). Its subscribe waiter owns the outcome, so the
+/// event surfaces and nothing is re-subscribed in place.
+fn run_provisional_assigned_close(conn: &mut Connection, t0: Instant) -> Refusal {
+    conn.begin_handshake().expect("handshake");
+    conn.handle_bytes(t0, &handshake_response_bytes())
+        .expect("Connected");
+    while conn.poll_event().is_some() {}
+
+    let handle: ConsumerHandle = conn.subscribe(SubscribeRequest {
+        topic: "persistent://public/default/broker-close-provisional".to_owned(),
+        subscription: "sub-broker-close-provisional".to_owned(),
+        receiver_queue_size: RQ,
+        ..Default::default()
+    });
+    let _ = drain_outbound(conn, handle);
+    while conn.poll_event().is_some() {}
+
+    let next_request_id = conn.peek_next_request_id_for_test();
+    conn.handle_bytes(
+        t0,
+        &close_consumer_frame(handle, Some("pulsar://other-broker:6650".to_owned())),
+    )
+    .expect("handle an assigned-url close of a provisional consumer");
+    let saw_close_event = drain_close_event(conn, handle);
+    let (subs, _grants) = drain_outbound(conn, handle);
+    Refusal {
+        resubscribed: subs.contains(&next_request_id),
+        saw_close_event,
+        connected_after: conn.is_connected(),
+    }
+}
+
 fn run_refusal_both(scenario: fn(&mut Connection, Instant) -> Refusal) -> (Refusal, Refusal) {
     let t0 = Instant::now();
     let tokio = {
@@ -418,6 +452,25 @@ fn run_refusal_both(scenario: fn(&mut Connection, Instant) -> Refusal) -> (Refus
         scenario(&mut conn, t0)
     };
     (tokio, moonpool)
+}
+
+#[test]
+fn assigned_url_close_of_a_provisional_consumer_surfaces_the_event_identically() {
+    let (tokio_reaction, moonpool_reaction) = run_refusal_both(run_provisional_assigned_close);
+    assert_eq!(
+        tokio_reaction, moonpool_reaction,
+        "tokio and moonpool diverged on an assigned-url close of a provisional consumer",
+    );
+    assert_eq!(
+        tokio_reaction,
+        Refusal {
+            resubscribed: false,
+            saw_close_event: true,
+            connected_after: true,
+        },
+        "a provisional consumer's subscribe waiter owns the outcome: the close event surfaces \
+         for it and nothing is re-subscribed in place",
+    );
 }
 
 #[test]

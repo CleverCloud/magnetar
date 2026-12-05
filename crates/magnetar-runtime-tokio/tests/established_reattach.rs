@@ -68,6 +68,28 @@ struct Script {
     reattach_times: Mutex<Vec<Duration>>,
     /// Number of `CommandSubscribe`s received.
     subscribes: AtomicUsize,
+    /// How many first `CommandSubscribe`s (a consumer id the connection has not attached) to
+    /// receive and never answer.
+    unanswered_first_subscribes: AtomicUsize,
+    /// How many re-subscribe `CommandSubscribe`s (a consumer id the connection attached
+    /// before) to receive and never answer: neither `CommandSuccess` nor `CommandError`.
+    unanswered_resubscribes: AtomicUsize,
+    /// Answer each unanswered re-subscribe after all, but late: ahead of the answer to the next
+    /// re-subscribe, the way a slow broker finally replies to a request the client gave up on.
+    answer_unanswered_late: AtomicBool,
+    /// Request ids of the unanswered re-subscribes, held for a late answer.
+    late_replies: Mutex<Vec<u64>>,
+    /// Answer each unanswered re-subscribe after all, but DURING the retry leg's back-off: just
+    /// ahead of the leg's lookup response, the first frame the leg sends after waiting. `None`
+    /// is off; `Some(None)` replies `CommandSuccess` and `Some(Some(code))` replies
+    /// `CommandError` with that code.
+    late_during_backoff: Mutex<Option<Option<pb::ServerError>>>,
+    /// Request ids of the unanswered re-subscribes, held for [`Script::late_during_backoff`].
+    backoff_replies: Mutex<Vec<u64>>,
+    /// Session clock reading at every re-subscribe `CommandSubscribe`.
+    resubscribe_times: Mutex<Vec<Duration>>,
+    /// Number of consumer `CommandFlow`s received.
+    flows: AtomicUsize,
     /// Number of lookups received.
     lookups: AtomicUsize,
     /// Accepted TCP connections.
@@ -100,6 +122,20 @@ fn outgoing(payload: &'static [u8]) -> OutgoingMessage {
         txn_id: None,
         source_message_id: None,
     }
+}
+
+/// Consume one unit of a "do not answer the next n" budget; `false` once it is spent.
+fn take_one(budget: &AtomicUsize) -> bool {
+    // A compare-exchange loop rather than `fetch_update`, which newer toolchains deprecate in
+    // favour of `try_update` (not available at the 1.95 MSRV).
+    let mut left = budget.load(Ordering::SeqCst);
+    while left > 0 {
+        match budget.compare_exchange(left, left - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(current) => left = current,
+        }
+    }
+    false
 }
 
 fn emit(out: &mut BytesMut, cmd: &pb::BaseCommand) {
@@ -221,6 +257,16 @@ fn answer(
         pb::base_command::Type::Lookup => {
             let Some(l) = &cmd.lookup_topic else { return };
             let seen = script.lookups.fetch_add(1, Ordering::SeqCst);
+            if seen > 0 {
+                let kind = *script.late_during_backoff.lock();
+                for late in script.backoff_replies.lock().drain(..) {
+                    match kind {
+                        Some(None) => emit_success(out, late),
+                        Some(Some(code)) => emit_error(out, late, code),
+                        None => {}
+                    }
+                }
+            }
             let leg = (seen > 0)
                 .then(|| script.leg_lookups.lock().pop_front())
                 .flatten();
@@ -309,6 +355,26 @@ fn answer(
             let Some(sub) = &cmd.subscribe else { return };
             script.subscribes.fetch_add(1, Ordering::SeqCst);
             let resubscribe = s.attached.contains_key(&sub.consumer_id);
+            if resubscribe {
+                script.resubscribe_times.lock().push(now);
+                for late in script.late_replies.lock().drain(..) {
+                    emit_success(out, late);
+                }
+            }
+            let unanswered = if resubscribe {
+                &script.unanswered_resubscribes
+            } else {
+                &script.unanswered_first_subscribes
+            };
+            if take_one(unanswered) {
+                if resubscribe && script.answer_unanswered_late.load(Ordering::SeqCst) {
+                    script.late_replies.lock().push(sub.request_id);
+                }
+                if resubscribe && script.late_during_backoff.lock().is_some() {
+                    script.backoff_replies.lock().push(sub.request_id);
+                }
+                return;
+            }
             let reject = resubscribe
                 .then(|| script.subscribe_rejects.lock().pop_front())
                 .flatten();
@@ -321,6 +387,7 @@ fn answer(
         }
         pb::base_command::Type::Flow => {
             let Some(flow) = &cmd.flow else { return };
+            script.flows.fetch_add(1, Ordering::SeqCst);
             let attachments = s.attached.get(&flow.consumer_id).copied().unwrap_or(0);
             if attachments >= 2 && !s.pushed {
                 s.pushed = true;
@@ -421,16 +488,39 @@ async fn spawn_broker(script: Arc<Script>) -> String {
 }
 
 async fn connect(script: &Arc<Script>, limit: Option<u32>) -> Client {
-    let url = spawn_broker(script.clone()).await;
-    tokio::time::timeout(
-        HANG_GUARD,
-        Client::connect(&url, ConnectionConfig::default()),
+    connect_with(script, limit, ConnectionConfig::default()).await
+}
+
+/// Shorter than the default 30 s so a deadline fires inside a test, and shorter than the
+/// default 30 s keepalive interval so only the pending-subscribe arm can have produced the
+/// deadline the driver wakes on.
+const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// [`connect`] under an `operation_timeout` of [`SUBSCRIBE_TIMEOUT`].
+async fn connect_deadline(script: &Arc<Script>, limit: Option<u32>) -> Client {
+    connect_with(
+        script,
+        limit,
+        ConnectionConfig {
+            operation_timeout: SUBSCRIBE_TIMEOUT,
+            ..ConnectionConfig::default()
+        },
     )
     .await
-    .expect("connect did not time out")
-    .expect("connect ok")
-    .with_operation_retry(policy())
-    .with_established_reattach_limit(limit)
+}
+
+async fn connect_with(
+    script: &Arc<Script>,
+    limit: Option<u32>,
+    config: ConnectionConfig,
+) -> Client {
+    let url = spawn_broker(script.clone()).await;
+    tokio::time::timeout(HANG_GUARD, Client::connect(&url, config))
+        .await
+        .expect("connect did not time out")
+        .expect("connect ok")
+        .with_operation_retry(policy())
+        .with_established_reattach_limit(limit)
 }
 
 /// A client whose retry legs resolve the owner through its routing (`routed`), or a
@@ -996,6 +1086,239 @@ async fn segment_child_still_terminalizes_after_bounded_budget() {
         }
         other => panic!("expected the lookup's TopicNotFound, got {other:?}"),
     }
+    client.close().await;
+}
+
+/// A FIRST subscribe the broker never answers stays with the client's open loop, which bounds
+/// it by `operation_timeout` (issue #936, ADR-0158): the call resolves `ClientError::Timeout`
+/// at the deadline, the connection stays usable, and the next subscribe is answered. The
+/// pending-subscribe deadline arms only for a consumer that has attached once, because a
+/// first subscribe is user-driven and its injected-clock baseline may be a whole keepalive
+/// interval old; this pins that the two owners do not both act on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unanswered_first_subscribe_resolves_with_a_timeout_at_the_deadline() {
+    let script = script_with(|s| s.unanswered_first_subscribes.store(1, Ordering::SeqCst));
+    let client = connect_deadline(&script, None).await;
+    let topic = "persistent://public/default/first-subscribe-936-tokio";
+    let started = tokio::time::Instant::now();
+    let result = tokio::time::timeout(
+        HANG_GUARD,
+        client.subscribe(SubscribeRequest {
+            topic: topic.to_owned(),
+            subscription: "established-reattach".to_owned(),
+            sub_type: pb::command_subscribe::SubType::Exclusive,
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect("the unanswered first subscribe did not hang");
+    match result {
+        Err(ClientError::Timeout(_)) => {}
+        other => panic!(
+            "expected a timeout at the operation deadline, got {:?}",
+            other.err()
+        ),
+    }
+    assert!(
+        started.elapsed() >= SUBSCRIBE_TIMEOUT.mul_f32(0.9),
+        "the call must run to its deadline, not fail early: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(script.subscribes.load(Ordering::SeqCst), 1);
+    // The expired first attempt wedged nothing: a fresh subscribe on the connection lands.
+    let consumer = subscribe(&client, topic).await;
+    assert_eq!(consumer.state(), HandleState::Ready);
+    assert_eq!(script.subscribes.load(Ordering::SeqCst), 2);
+    client.close().await;
+}
+
+/// The assigned URL a PIP-307 close names. It is only a flag on the in-place path: the retry
+/// leg resolves the owner through lookup and never dials it.
+const ASSIGNED_URL: &str = "pulsar://assigned-broker.invalid:6650";
+
+/// Issue #936 (a), the wedge. An ESTABLISHED consumer's broker close carries a PIP-307 assigned
+/// URL, so it re-subscribes in place — and the broker never answers that `CommandSubscribe`.
+/// Before ADR-0158 nothing expired it: the flow release rides its reply, so `receive()` parked
+/// forever and every later close was refused an in-place re-subscribe. Now the connection's
+/// `operation_timeout` deadline (which the driver wakes on) feeds the ADR-0157 retry leg, the
+/// leg's re-subscribe is answered, and the parked `receive()` resumes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unanswered_resubscribe_expires_at_the_deadline_and_receive_resumes() {
+    let script = script_with(|s| {
+        *s.close_consumer.lock() = Some(Some(ASSIGNED_URL.to_owned()));
+        s.unanswered_resubscribes.store(1, Ordering::SeqCst);
+    });
+    let client = connect_deadline(&script, None).await;
+    let consumer = subscribe(
+        &client,
+        "persistent://public/default/resubscribe-deadline-936-tokio",
+    )
+    .await;
+    let message = tokio::time::timeout(HANG_GUARD, consumer.receive())
+        .await
+        .expect("receive did not hang: the unanswered re-subscribe expired")
+        .expect("a message after the retried subscribe");
+    assert_eq!(&message.payload[..], b"after-recovery");
+    assert_eq!(
+        script.subscribes.load(Ordering::SeqCst),
+        3,
+        "the initial subscribe, the unanswered in-place one and the retry leg's"
+    );
+    let times = script.resubscribe_times.lock().clone();
+    assert_eq!(times.len(), 2);
+    assert!(
+        times[1] >= times[0] + SUBSCRIBE_TIMEOUT.mul_f32(0.9),
+        "the retry must wait for the deadline, not race it: {times:?}"
+    );
+    assert_eq!(consumer.state(), HandleState::Ready);
+    assert!(consumer.terminal_failure().is_none());
+    client.close().await;
+}
+
+/// Issue #936 (b): with the opt-in `established_reattach_limit` and a broker that never answers
+/// a re-subscribe, the expiry terminalizes the consumer and the PARKED `receive()` resolves the
+/// typed failure instead of waiting forever; nothing re-subscribes again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unanswered_resubscribe_terminalizes_a_parked_receive_under_the_reattach_limit() {
+    let script = script_with(|s| {
+        *s.close_consumer.lock() = Some(Some(ASSIGNED_URL.to_owned()));
+        s.unanswered_resubscribes.store(1_000, Ordering::SeqCst);
+    });
+    let client = connect_deadline(&script, Some(0)).await;
+    let consumer = subscribe(
+        &client,
+        "persistent://public/default/resubscribe-limit-936-tokio",
+    )
+    .await;
+    match tokio::time::timeout(HANG_GUARD, consumer.receive())
+        .await
+        .expect("receive did not hang: the expiry terminalized the consumer")
+    {
+        Err(ClientError::Terminated(failure)) => {
+            assert_eq!(failure.kind, TerminalFailureKind::ReattachLimitExceeded);
+            assert_eq!(failure.code, -1);
+            assert_eq!(failure.message, "consumer subscribe timeout");
+        }
+        other => panic!("expected a typed ReattachLimitExceeded, got {other:?}"),
+    }
+    assert!(consumer.is_terminal());
+    assert!(matches!(consumer.state(), HandleState::Terminated(_)));
+    assert_eq!(
+        script.subscribes.load(Ordering::SeqCst),
+        2,
+        "no re-subscribe follows a terminalized consumer"
+    );
+    client.close().await;
+}
+
+/// Issue #936 (d): the broker finally answers the expired re-subscribe, just ahead of the answer
+/// to the retry that replaced it. The late reply finds no pending request and is ignored; the
+/// consumer attaches once, on the retry, and releases exactly one initial flow after each of its
+/// two attachments.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_reply_to_an_expired_resubscribe_is_ignored() {
+    let script = script_with(|s| {
+        *s.close_consumer.lock() = Some(Some(ASSIGNED_URL.to_owned()));
+        s.unanswered_resubscribes.store(1, Ordering::SeqCst);
+        s.answer_unanswered_late.store(true, Ordering::SeqCst);
+    });
+    let client = connect_deadline(&script, None).await;
+    let consumer = subscribe(
+        &client,
+        "persistent://public/default/resubscribe-late-936-tokio",
+    )
+    .await;
+    let message = tokio::time::timeout(HANG_GUARD, consumer.receive())
+        .await
+        .expect("receive did not hang")
+        .expect("a message after the retried subscribe");
+    assert_eq!(&message.payload[..], b"after-recovery");
+    assert_eq!(script.subscribes.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        script.flows.load(Ordering::SeqCst),
+        2,
+        "one initial flow per attachment: the late reply released none"
+    );
+    assert_eq!(consumer.state(), HandleState::Ready);
+    assert!(consumer.terminal_failure().is_none());
+    client.close().await;
+}
+
+/// Issue #936 (d), the window ADR-0158 owns: the broker answers the expired re-subscribe
+/// `CommandSuccess` while the retry leg is still BACKING OFF — the reply goes out just ahead of
+/// the leg's lookup response — so nothing is pending for it. It must not release a second
+/// initial flow nor arm a second leg: the consumer attaches once, on the leg's own re-issue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_success_during_the_backoff_of_an_expired_resubscribe_is_ignored() {
+    let script = script_with(|s| {
+        *s.close_consumer.lock() = Some(Some(ASSIGNED_URL.to_owned()));
+        s.unanswered_resubscribes.store(1, Ordering::SeqCst);
+        *s.late_during_backoff.lock() = Some(None);
+    });
+    let client = connect_deadline(&script, None).await;
+    let consumer = subscribe(
+        &client,
+        "persistent://public/default/resubscribe-backoff-ok-936-tokio",
+    )
+    .await;
+    let message = tokio::time::timeout(HANG_GUARD, consumer.receive())
+        .await
+        .expect("receive did not hang")
+        .expect("a message after the retried subscribe");
+    assert_eq!(&message.payload[..], b"after-recovery");
+    assert_eq!(script.subscribes.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        script.lookups.load(Ordering::SeqCst),
+        2,
+        "the initial lookup and exactly one leg's"
+    );
+    assert_eq!(
+        script.flows.load(Ordering::SeqCst),
+        2,
+        "one initial flow per attachment: the late Success released none"
+    );
+    assert_eq!(consumer.state(), HandleState::Ready);
+    assert!(consumer.terminal_failure().is_none());
+    client.close().await;
+}
+
+/// Issue #936 (d): the same window with a late `CommandError`. A retryable error for a request
+/// nobody is waiting on any more must not be counted as one more failure: no second leg, no
+/// second attempt, no second lookup.
+///
+/// A behavioural guard, not the witness: a superfluous second leg is dropped by
+/// `retry_request_topic`'s own currency check before it reaches a lookup, so this test stays
+/// green with the proto-level refusal of the late error removed (checked on both runtimes) and
+/// cannot be what catches that regression. The witness is the `magnetar-proto` test
+/// `late_error_during_the_backoff_of_an_expired_consumer_subscribe_arms_no_second_leg`, which
+/// goes red with that refusal removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_error_during_the_backoff_of_an_expired_resubscribe_is_ignored() {
+    let script = script_with(|s| {
+        *s.close_consumer.lock() = Some(Some(ASSIGNED_URL.to_owned()));
+        s.unanswered_resubscribes.store(1, Ordering::SeqCst);
+        *s.late_during_backoff.lock() = Some(Some(pb::ServerError::ServiceNotReady));
+    });
+    let client = connect_deadline(&script, None).await;
+    let consumer = subscribe(
+        &client,
+        "persistent://public/default/resubscribe-backoff-err-936-tokio",
+    )
+    .await;
+    let message = tokio::time::timeout(HANG_GUARD, consumer.receive())
+        .await
+        .expect("receive did not hang")
+        .expect("a message after the retried subscribe");
+    assert_eq!(&message.payload[..], b"after-recovery");
+    assert_eq!(
+        script.subscribes.load(Ordering::SeqCst),
+        3,
+        "no second re-issue: the late error armed no second leg"
+    );
+    assert_eq!(script.lookups.load(Ordering::SeqCst), 2);
+    assert_eq!(script.flows.load(Ordering::SeqCst), 2);
+    assert_eq!(consumer.state(), HandleState::Ready);
+    assert!(consumer.terminal_failure().is_none());
     client.close().await;
 }
 

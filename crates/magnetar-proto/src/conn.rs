@@ -572,6 +572,18 @@ const PRODUCER_OPEN_TIMEOUT_CODE: i32 = -1;
 /// publish in a bug report.
 const PRODUCER_OPEN_TIMEOUT_MESSAGE: &str = "producer open timeout";
 
+/// Error code surfaced when a re-attach `CommandSubscribe` the broker never answers reaches its
+/// `operation_timeout` deadline (issue #936, ADR-0158).
+///
+/// Same `-1` sentinel as [`SEND_TIMEOUT_CODE`], paired with
+/// [`CONSUMER_SUBSCRIBE_TIMEOUT_MESSAGE`].
+const CONSUMER_SUBSCRIBE_TIMEOUT_CODE: i32 = -1;
+
+/// Error message paired with [`CONSUMER_SUBSCRIBE_TIMEOUT_CODE`]. Callers match on this exact
+/// string, distinct from the ack, send, producer-open and seek sentinels that share the `-1`
+/// code.
+const CONSUMER_SUBSCRIBE_TIMEOUT_MESSAGE: &str = "consumer subscribe timeout";
+
 /// Error code surfaced when a `CommandSeek` the broker never answers reaches its
 /// `operation_timeout` deadline (ADR-0153).
 ///
@@ -676,6 +688,16 @@ enum SubscribeAckAction {
     ReleaseFlow,
 }
 
+/// The `operation_timeout` deadline of a pending re-attach `CommandSubscribe`
+/// ([`Connection::pending_consumer_subscribe_deadline`], issue #936, ADR-0158).
+#[derive(Debug, Clone, Copy)]
+enum SubscribeDeadline {
+    /// Emitted, not yet stamped by a [`Connection::handle_timeout`] tick.
+    Unstamped,
+    /// Stamped; expires at this instant.
+    At(Instant),
+}
+
 // reason: variant payloads (handle, watcher_id) are carried for the derived
 // `Debug` trace context and may be read by future dispatch paths; the compiler ignores derived
 // traits for dead-code analysis so we scope a single allow here rather than reverting to a
@@ -703,6 +725,21 @@ enum PendingRequestKind {
     },
     ConsumerSubscribe {
         handle: ConsumerHandle,
+        /// Injected-clock (ADR-0011) baseline the `operation_timeout` deadline of issue #936
+        /// (ADR-0158) is measured from: the first [`Connection::handle_timeout`] tick after the
+        /// request was emitted, `None` until that tick.
+        ///
+        /// [`Connection::emit_command_subscribe`] has no `now` parameter, and the instant a
+        /// frame was last decoded is the wrong stand-in: a retry leg re-issues the subscribe
+        /// only after its back-off and an owner lookup that may have run on another connection,
+        /// so with `operation_timeout` below the back-off the connection's `last_activity` is
+        /// already older than the limit when the request is sent, and the request would expire
+        /// before the broker could answer it. So the emit leaves it `None`, an unstamped
+        /// request that is eligible for a deadline makes [`Connection::poll_timeout`] return an
+        /// immediate wake (the instant `last_activity` names, which has already passed), and
+        /// `handle_timeout` stamps it with the `now` it is given before its sweep runs. The
+        /// stamp happens once and costs one tick, so there is no busy loop.
+        enqueued_at: Option<Instant>,
     },
     ConsumerSeek {
         handle: ConsumerHandle,
@@ -2905,6 +2942,18 @@ impl Connection {
     /// A zero-queue consumer is credited by its owner through [`Self::flow`], and the engines'
     /// own post-seek path never grants for one either, so the flow release is withdrawn for it:
     /// `CommandFlow` for zero permits is a protocol error.
+    ///
+    /// That withdrawal also clears the token by which a subscribe generation is current
+    /// ([`Self::consumer_subscribe_retry_is_current`] reads `flow_on_subscribe_ack` and its
+    /// request id), so this connection-owned post-seek re-subscribe, for a
+    /// `receiver_queue_size == 0` consumer only, arms no `operation_timeout` deadline (ADR-0158,
+    /// "Uncovered"): a broker that never answers it leaves the consumer unattached until the next
+    /// broker close of that consumer, which the cleared flag no longer refuses, or the next
+    /// reconnect rebuilds it. It runs for a forgotten seek (`rejected == false`, from the
+    /// forgotten seek's `Success` or from [`Self::abandon_consumer_seek_waiter`]) and, with
+    /// `rejected == true`, for a seek that was rejected or timed out, awaited or forgotten, and
+    /// found the consumer torn down ([`Self::recover_consumer_after_rejected_seek`], reached
+    /// from the `CommandError` arm and from `expire_pending_seek`).
     fn reattach_after_unowned_seek(
         &mut self,
         handle: ConsumerHandle,
@@ -3691,7 +3740,7 @@ impl Connection {
                 {
                     self.fail_sends_of_closed_producer(handle, request_id);
                 }
-                if let Some(PendingRequestKind::ConsumerSubscribe { handle }) = kind {
+                if let Some(PendingRequestKind::ConsumerSubscribe { handle, .. }) = kind {
                     let (waiter_id, flow_now) = self
                         .consumers
                         .get(&handle)
@@ -4277,8 +4326,9 @@ impl Connection {
                 //   - Same-broker bundle unload / reassignment on a LIVE socket (`pulsar-admin
                 //     topics unload`, bundle split, load shedding): no TCP drop follows, so no
                 //     supervised reconnect ever runs.
-                //   - PIP-188 topic migration or an Extensible-Load-Manager multi-phase unload
-                //     (`assigned_broker_service_url` set): the URL is a dial hint.
+                //   - PIP-307 graceful unload on an Extensible Load Manager cluster
+                //     (`assigned_broker_service_url` set): the URL is a dial hint. (PIP-188 topic
+                //     migration is the separate `CommandTopicMigrated`, handled below.)
                 //   - Broker restart / failover / cluster swap via `ServiceUrlProvider`: TCP drops
                 //     next; the supervised reconnect re-attaches via `rebuild_producers`.
                 //   - Admin-initiated forced delete: the re-attach below is rejected non-retryably
@@ -4305,8 +4355,9 @@ impl Connection {
                 // restarted. Re-attach it IN PLACE on this socket instead, exactly like the
                 // `CommandCloseConsumer` twin below does for issue #307.
                 //
-                // Unlike the consumer twin, `assigned_broker_service_url = Some(url)` takes
-                // the SAME in-place path: no existing path owns
+                // `assigned_broker_service_url = Some(url)` takes the SAME in-place path as
+                // the URL-less close — and, since issue #935, so does the consumer twin
+                // above: no existing path owns
                 // `ProducerClosedByBroker { assigned_broker_service_url: Some(_) }` on a
                 // live socket (the driver's migration arm keys on
                 // `ConnectionEvent::TopicMigrated`), and on an Extensible-Load-Manager
@@ -4387,8 +4438,9 @@ impl Connection {
                 let handle = ConsumerHandle(close.consumer_id);
                 // Mirroring #56 (producer-side fix): the broker sends
                 // `CommandCloseConsumer` for several transient reasons —
-                // PIP-188 topic migration, broker restart, supervised
-                // failover, and as part of seek processing (the broker
+                // a PIP-307 graceful unload (`assigned_broker_service_url`
+                // set), a same-broker bundle reassignment, broker restart,
+                // supervised failover, and as part of seek processing (the broker
                 // tears the dispatcher's consumer down before resetting
                 // the cursor; this fires for **every** seek). All these
                 // cases are transient at the protocol level; the
@@ -4457,8 +4509,9 @@ impl Connection {
                 // dropped mid-subscribe.
                 //
                 // Issue #935: an ESTABLISHED consumer takes the same path for
-                // `assigned_broker_service_url = Some(url)` — the Extensible-Load-Manager
-                // shape of a plain unload. Before, it only surfaced a
+                // `assigned_broker_service_url = Some(url)` — the PIP-307
+                // Extensible-Load-Manager shape of a plain unload (not PIP-188, whose
+                // migration is the separate `CommandTopicMigrated`). Before, it only surfaced a
                 // `ConsumerClosedByBroker` event no driver reads, and the consumer stayed
                 // detached forever. When the URL names another broker, the in-place
                 // re-subscribe is rejected and the established-reattach policy takes
@@ -4473,7 +4526,7 @@ impl Connection {
                     // Issue #346: an ack in flight when the broker tears this
                     // consumer's dispatcher down is orphaned — the old consumer id
                     // is gone, so no `CommandAckResponse` for it will EVER arrive on
-                    // this connection; `resubscribe_consumer_after_broker_close`
+                    // this connection; `emit_in_place_consumer_resubscribe`
                     // below attaches a FRESH consumer id via `CommandSubscribe`
                     // (see the #307 ROOT CAUSE comment above). Fail every pending
                     // ack for `handle` fast, right here, so the caller's
@@ -4481,7 +4534,7 @@ impl Connection {
                     // the `ack_response_timeout` backstop (or, if that knob is
                     // disabled, forever).
                     //
-                    // MUST run before `resubscribe_consumer_after_broker_close` —
+                    // MUST run before `emit_in_place_consumer_resubscribe` —
                     // that helper early-returns on `closed` /
                     // `terminal_failure.is_some()` / `pending_seek.is_some()` /
                     // `flow_on_subscribe_ack`, any of which would otherwise skip
@@ -4494,19 +4547,77 @@ impl Connection {
                     // otherwise either drop the event or, if a `SubscribeAcked`
                     // wait is parked, mistake it for a terminal close). The
                     // method drains any older stale close events for this handle.
-                    if self.emit_in_place_consumer_resubscribe(handle).is_some() {
-                        let assigned = close.assigned_broker_service_url.is_some();
+                    // Bounded outside the macro: a `tracing` field expression only runs when
+                    // a subscriber enables the level, and the sim-coverage gate runs with
+                    // none.
+                    let assigned_broker_service_url = close
+                        .assigned_broker_service_url
+                        .as_deref()
+                        .map(crate::log_fields::truncate_broker_str);
+                    let assigned = assigned_broker_service_url.is_some();
+                    if let Some(request_id) = self.emit_in_place_consumer_resubscribe(handle) {
                         // The re-subscribe above found the slot, so there is no `None` arm to
                         // take: one expression, not an `if let` whose closing brace would carry
                         // that unreachable edge as an uncovered line (LLVM 23 line attribution).
-                        self.consumers
+                        //
+                        // Only the WARN arm below reads `topic` and `subscription`, so the
+                        // routine URL-less close clones neither.
+                        let (topic, subscription) = self
+                            .consumers
                             .get(&handle)
-                            .inspect(|slot| slot.state.lock().reattach_immediately = assigned);
+                            .map(|slot| {
+                                slot.state.lock().reattach_immediately = assigned;
+                                if assigned {
+                                    (
+                                        slot.identity.topic.clone(),
+                                        slot.identity.subscription.clone(),
+                                    )
+                                } else {
+                                    Default::default()
+                                }
+                            })
+                            .unwrap_or_default();
+                        // Issue #936: a PIP-307 `Some(url)` close of an ESTABLISHED consumer is
+                        // the Extensible-Load-Manager shape of a plain unload, and the
+                        // in-place re-subscribe it triggers is a rare, operator-relevant event
+                        // that used to leave no trace — so a consumer parked behind a broker
+                        // that never answered it was invisible in the logs. It is a WARN. The
+                        // producer twin (#451) warns on every in-place re-attach; the consumer
+                        // keeps DEBUG for the URL-less same-broker close, the routine bundle
+                        // reassignment.
+                        match assigned_broker_service_url {
+                            Some(assigned_broker_service_url) => tracing::warn!(
+                                target: "magnetar_proto::conn",
+                                handle = ?handle,
+                                topic = %topic,
+                                subscription = %subscription,
+                                request_id = ?request_id,
+                                assigned_broker_service_url,
+                                "broker closed attached consumer with an assigned broker; \
+                                 re-subscribing in place (#307, #935, #936)"
+                            ),
+                            None => tracing::debug!(
+                                target: "magnetar_proto::conn",
+                                handle = ?handle,
+                                request_id = ?request_id,
+                                "broker closed running consumer; re-subscribed in place (#307, #935)"
+                            ),
+                        }
+                    } else {
+                        // Refused, and each refusal has its own owner of the re-attach. A closing
+                        // or terminal consumer is not re-attached at all, by design. A seek in
+                        // flight re-attaches it when the seek completes
+                        // (`resubscribe_consumer_after_seek`, or `reattach_after_unowned_seek`
+                        // when its awaiting future was dropped). A re-attach already in flight
+                        // (`flow_on_subscribe_ack`, which is what an unanswered re-subscribe
+                        // leaves behind until its deadline, ADR-0158) is settled by its own
+                        // answer or its own expiry. This close needs no second re-attach; the
+                        // refusal is the trace an operator needs.
                         tracing::debug!(
                             target: "magnetar_proto::conn",
                             handle = ?handle,
                             assigned,
-                            "broker closed running consumer; re-subscribed in place (#307, #935)"
+                            "broker closed consumer; in-place re-subscribe refused (#936)"
                         );
                     }
                 } else {
@@ -5256,6 +5367,57 @@ impl Connection {
             })
     }
 
+    /// Where the `operation_timeout` deadline of a pending re-attach `CommandSubscribe`
+    /// stands, or `None` when this request arms none (issue #936, ADR-0158).
+    ///
+    /// ONE predicate for [`Self::poll_timeout`]'s arm, [`Self::handle_timeout`]'s stamping
+    /// pass and its sweep, for the reason [`Self::pending_producer_open_deadline`] gives.
+    ///
+    /// Two requests arm nothing. A subscribe for a consumer that has never attached belongs
+    /// to the routing-aware client open loop, which owns the first attachment and bounds it
+    /// with its own provider-backed `operation_timeout` timer (`cancel_consumer_subscribe`
+    /// tears the slot and this request down when it fires). A subscribe that is not its
+    /// consumer's CURRENT generation ([`Self::consumer_subscribe_retry_is_current`]) is one a
+    /// seek, a rebuild or a retry has superseded, or belongs to a consumer that is closing,
+    /// unsubscribing or terminal: no retry leg could honour its expiry, because the leg's own
+    /// liveness check is this one, so arming it would only spend an attempt and raise a
+    /// transient event for a generation nobody owns.
+    ///
+    /// An eligible request is [`SubscribeDeadline::Unstamped`] until the first
+    /// [`Self::handle_timeout`] tick after its emit stamps it, and [`SubscribeDeadline::At`]
+    /// the stamp plus `operation_timeout` after that.
+    ///
+    /// Lock-ordering (ADR-0038): `&self` means the connection-wide mutex is already held by
+    /// the caller; each per-slot mutex is taken BELOW it in its own scoped acquisition.
+    fn pending_consumer_subscribe_deadline(
+        &self,
+        request_id: RequestId,
+        kind: &PendingRequestKind,
+    ) -> Option<(ConsumerHandle, SubscribeDeadline)> {
+        let PendingRequestKind::ConsumerSubscribe {
+            handle,
+            enqueued_at,
+        } = kind
+        else {
+            return None;
+        };
+        let attached_before = self
+            .consumers
+            .get(handle)
+            .is_some_and(|slot| slot.state.lock().has_ever_attached);
+        if !(attached_before && self.consumer_subscribe_retry_is_current(*handle, request_id)) {
+            return None;
+        }
+        let deadline = match enqueued_at {
+            Some(stamp) => SubscribeDeadline::At(crate::time::deadline_with_clamp(
+                *stamp,
+                self.config.operation_timeout,
+            )),
+            None => SubscribeDeadline::Unstamped,
+        };
+        Some((*handle, deadline))
+    }
+
     /// Deadline of a pending `CommandSeek`, awaited or forgotten, or `None` when this request
     /// arms none (ADR-0153).
     ///
@@ -5428,6 +5590,24 @@ impl Connection {
         for kind in self.pending_requests.values() {
             if let Some((_, deadline)) = self.pending_producer_open_deadline(kind) {
                 consider(deadline);
+            }
+        }
+        // Issue #936: the same wake for a pending re-attach `CommandSubscribe` of an
+        // established consumer, which is what makes `handle_timeout`'s sweep fire on time.
+        // `pending_consumer_subscribe_deadline` is the predicate the sweep applies. An
+        // unstamped one asks for an immediate tick (the instant of the last decoded frame has
+        // already passed), at which `handle_timeout` stamps it; that happens once per request,
+        // so the wake cannot repeat.
+        for (rid, kind) in &self.pending_requests {
+            match self.pending_consumer_subscribe_deadline(*rid, kind) {
+                Some((_, SubscribeDeadline::At(deadline))) => consider(deadline),
+                // One expression: an `if let` here would carry the `last_activity == None` edge
+                // as an uncovered line, and a connection that has decoded no frame has no
+                // instant to name (the next tick of any kind stamps the request instead).
+                Some((_, SubscribeDeadline::Unstamped)) => {
+                    self.last_activity.into_iter().for_each(&mut consider);
+                }
+                None => {}
             }
         }
         // ADR-0153: the same wake for a pending `CommandSeek`, awaited or forgotten, so the
@@ -5990,6 +6170,53 @@ impl Connection {
             self.expire_pending_producer_open(rid, handle);
         }
 
+        // Issue #936: `operation_timeout` backstop for a pending re-attach `CommandSubscribe`
+        // of an established consumer. Until ADR-0158 no sweep covered a consumer subscribe (the
+        // Ack and seek sweeps around this one predate it), so a re-subscribe the broker never
+        // answered (the in-place one after a `CommandCloseConsumer` carrying a PIP-307 URL, a
+        // reconnect rebuild, or the one a seek's reset emits) left the consumer at
+        // `flow_on_subscribe_ack` for the life of the connection: `receive()` parked with no
+        // error, and every LATER broker close was refused an in-place re-subscribe by
+        // `consumer_reattach_in_place_is_eligible`.
+        // Two-phase collect-then-mutate, the same shape as the sweeps around it. The stamping
+        // pass comes first: a re-attach emitted since the last tick has no baseline yet, and
+        // `now` is the earliest instant the connection can name for it, so its full
+        // `operation_timeout` runs from here whatever the connection's `last_activity` says.
+        let unstamped_subscribes: Vec<(RequestId, ConsumerHandle)> = self
+            .pending_requests
+            .iter()
+            .filter_map(|(rid, kind)| {
+                let (handle, deadline) = self.pending_consumer_subscribe_deadline(*rid, kind)?;
+                matches!(deadline, SubscribeDeadline::Unstamped).then_some((*rid, handle))
+            })
+            .collect();
+        for (rid, handle) in unstamped_subscribes {
+            // The same key, the same handle, now with a baseline: an insert is one expression
+            // with no failed-lookup edge.
+            self.pending_requests.insert(
+                rid,
+                PendingRequestKind::ConsumerSubscribe {
+                    handle,
+                    enqueued_at: Some(now),
+                },
+            );
+        }
+        let expired_subscribes: Vec<(RequestId, ConsumerHandle)> = self
+            .pending_requests
+            .iter()
+            .filter_map(|(rid, kind)| {
+                match self.pending_consumer_subscribe_deadline(*rid, kind)? {
+                    (handle, SubscribeDeadline::At(deadline)) if now >= deadline => {
+                        Some((*rid, handle))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        for (rid, handle) in expired_subscribes {
+            self.expire_pending_consumer_subscribe(rid, handle);
+        }
+
         // ADR-0153: `operation_timeout` backstop for a pending `CommandSeek`. `begin_seek`
         // froze the consumer when the seek was issued and only the broker's reply lifts that, so
         // a seek the broker never answers (a dropped reply on an otherwise healthy connection)
@@ -6062,6 +6289,81 @@ impl Connection {
             rid,
             PRODUCER_OPEN_TIMEOUT_CODE,
             PRODUCER_OPEN_TIMEOUT_MESSAGE,
+            ReattachFailureSource::OpenTimeout,
+        );
+    }
+
+    /// Dispose of one re-attach `CommandSubscribe` whose `operation_timeout` elapsed without a
+    /// reply (issue #936, ADR-0158).
+    ///
+    /// The consumer twin of [`Self::expire_pending_producer_open`]: the silence is one more
+    /// established re-attach failure, decided by the same policy point as a broker
+    /// `CommandError` ([`Self::note_established_failure`], issue #935). By default it arms one
+    /// more `DriverRetry::Consumer` leg plus its public `SubscribeFailedTransient` twin; it
+    /// terminalizes only under the opt-in `established_reattach_limit` (or for a bounded
+    /// segment child's [`crate::OperationRetryConfig`]), which resolves a parked `receive()`
+    /// or a seek's parked subscribe waiter with the typed failure. The caller has already
+    /// proved the consumer attached before and that the request is its current generation, so
+    /// the first-subscribe branch of the `CommandError` arm cannot apply here.
+    ///
+    /// `flow_on_subscribe_ack`, `flow_on_subscribe_ack_request` and `subscribe_waiter_request`
+    /// are deliberately LEFT at the expired generation, exactly as the `CommandError` arm
+    /// leaves them: they are the retry leg's liveness token
+    /// ([`Self::consumer_subscribe_retry_is_current`] requires the failed request id to be the
+    /// waiter's or the flow-owned one before `retry_consumer_subscribe_if_current`
+    /// re-emits), so clearing them would arm a leg that then refuses to fire and leave the
+    /// consumer with neither a pending subscribe nor a retry. In-place re-subscribe
+    /// eligibility returns when the retry's own `CommandSuccess` clears the flag, or when the
+    /// consumer is terminalized. A reply that arrives for the expired request finds no pending
+    /// request and is ignored by both the `Success` and the `Error` arm, so it can neither
+    /// release a second initial flow nor fail the retry.
+    ///
+    /// Lock-ordering (ADR-0038): the global mutex is held by the `&mut self` receiver, and the
+    /// per-slot mutex is taken below it in scoped acquisitions that end before the policy
+    /// point wakes any user future.
+    fn expire_pending_consumer_subscribe(&mut self, rid: RequestId, handle: ConsumerHandle) {
+        self.pending_requests.remove(&rid);
+        // Bounded outside the macro: a `tracing` field expression only runs when a
+        // subscriber enables the level, and the sim-coverage gate runs with none.
+        let operation_timeout_ms = self.config.operation_timeout.as_millis() as u64;
+        let slot = self.consumers.get(&handle);
+        let (topic, subscription) = slot
+            .map(|slot| {
+                (
+                    slot.identity.topic.clone(),
+                    slot.identity.subscription.clone(),
+                )
+            })
+            .unwrap_or_default();
+        // The attempt this expiry is: one past those already spent, 1 on a first expiry,
+        // which is the `attempts` the retry leg reports for it.
+        let attempts = slot.map_or(0, |slot| slot.state.lock().transient_subscribe_attempts);
+        let attempts = attempts.saturating_add(1);
+        // DEBUG, never WARN (ADR-0054's single-owner rule): the policy point below decides
+        // whether this failure is worth an operator's attention, and its owners say so at
+        // WARN, once, from `ReattachDecision::Retry { log_escalate }` — the driver's retry
+        // leg on the first expiry, every power-of-two one and every change of broker code,
+        // and the policy point itself on a terminal failure. An unconditional WARN here would
+        // log once per `operation_timeout` per consumer for as long as a silent broker never
+        // answers, and a second time on every escalation. This record keeps the topic and the
+        // subscription the leg's own record does not carry.
+        tracing::debug!(
+            target: "magnetar_proto::conn",
+            handle = ?handle,
+            topic = %topic,
+            subscription = %subscription,
+            request_id = ?rid,
+            attempts,
+            operation_timeout_ms,
+            "consumer subscribe unanswered within operation_timeout",
+        );
+        // Issue #935 / ADR-0157: the silence is one more established re-attach failure,
+        // decided by the same policy point as a broker `CommandError`.
+        let _ = self.note_established_failure(
+            ReattachTarget::Consumer(handle),
+            rid,
+            CONSUMER_SUBSCRIBE_TIMEOUT_CODE,
+            CONSUMER_SUBSCRIBE_TIMEOUT_MESSAGE,
             ReattachFailureSource::OpenTimeout,
         );
     }
@@ -6836,8 +7138,15 @@ impl Connection {
             ..Default::default()
         };
         let _ = self.encode_command(&base);
-        self.pending_requests
-            .insert(request_id, PendingRequestKind::ConsumerSubscribe { handle });
+        self.pending_requests.insert(
+            request_id,
+            // Unstamped: the first `handle_timeout` tick after this emit stamps it (issue #936,
+            // ADR-0158), so the deadline measures this request and not the connection's age.
+            PendingRequestKind::ConsumerSubscribe {
+                handle,
+                enqueued_at: None,
+            },
+        );
         if let Some(slot) = self.consumers.get(&handle) {
             let mut consumer = slot.state.lock();
             // Issue #427: the broker creates its dispatcher slot for this consumer id at
@@ -20348,7 +20657,7 @@ mod conn_state_tests {
     /// consumer's dispatcher down via a same-broker `CommandCloseConsumer`
     /// (`assigned_broker_service_url = None`) is orphaned — the old consumer
     /// id is gone, so no `CommandAckResponse` for it will ever arrive on this
-    /// connection (`resubscribe_consumer_after_broker_close` attaches a FRESH
+    /// connection (`emit_in_place_consumer_resubscribe` attaches a FRESH
     /// id). The close-handler sweep must fail the pending ack immediately
     /// with `Error{code: -1, message: "ack orphaned by broker consumer
     /// close"}` instead of leaving it parked until the `ack_response_timeout`
@@ -23730,6 +24039,979 @@ mod conn_state_tests {
             )),
             "with the open gone only the keepalive deadline remains armed"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // Issue #936 — a pending re-attach `CommandSubscribe` of an ESTABLISHED
+    // consumer carries an `operation_timeout` deadline (ADR-0158), the
+    // consumer twin of ADR-0125's pending-producer-open deadline.
+    // ---------------------------------------------------------------------
+
+    /// Deliberately below `ConnectionConfig::default().keepalive_interval` (30 s), so a
+    /// deadline `poll_timeout` surfaces at `t0 + 5 s` can only have come from the
+    /// pending-subscribe arm.
+    const SUBSCRIBE_DEADLINE_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Receiver queue (and so the initial flow grant) of the #936 consumers.
+    const SUBSCRIBE_DEADLINE_QUEUE: usize = 100;
+
+    /// Handshake + one attached (established) consumer, its initial flow granted, on a
+    /// connection whose `operation_timeout` is shorter than its keepalive interval.
+    fn subscribe_deadline_connection(
+        topic: &str,
+        retry: crate::OperationRetryConfig,
+    ) -> (Connection, ConsumerHandle) {
+        let mut conn = Connection::new(
+            ConnectionConfig {
+                operation_timeout: SUBSCRIBE_DEADLINE_TIMEOUT,
+                ..ConnectionConfig::default()
+            },
+            std::sync::Arc::new(std::time::SystemTime::now),
+        );
+        conn.set_operation_retry_config(retry);
+        conn.begin_handshake().expect("handshake");
+        conn.handle_bytes(Instant::now(), &handshake_response_bytes())
+            .expect("handle handshake");
+        let rid = conn.peek_next_request_id_for_test();
+        let handle = conn.subscribe(SubscribeRequest {
+            topic: topic.to_owned(),
+            subscription: "subscribe-deadline-936".to_owned(),
+            sub_type: pb::command_subscribe::SubType::Exclusive,
+            receiver_queue_size: SUBSCRIBE_DEADLINE_QUEUE,
+            ..Default::default()
+        });
+        feed_subscribe_success(&mut conn, rid);
+        assert!(conn.consume_initial_consumer_subscribe_completion(handle));
+        let _ = conn.initial_flow(handle, Instant::now());
+        let _ = drain_outbound_commands(&mut conn);
+        while conn.poll_event().is_some() {}
+        (conn, handle)
+    }
+
+    /// Feed a broker `CommandSuccess` for `request_id` decoded at `at`, so the connection's
+    /// `last_activity` (the ADR-0158 baseline of whatever it emits next) is under the test's
+    /// control.
+    fn feed_subscribe_success_at(conn: &mut Connection, request_id: u64, at: Instant) {
+        let ok = pb::BaseCommand {
+            r#type: pb::base_command::Type::Success as i32,
+            success: Some(pb::CommandSuccess {
+                request_id,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut buf = bytes::BytesMut::new();
+        encode_command(&mut buf, &ok).expect("encode CommandSuccess");
+        conn.handle_bytes(at, &buf).expect("handle CommandSuccess");
+    }
+
+    /// Every `CommandFlow` grant `commands` carries for `handle`.
+    fn subscribe_deadline_flow_grants(
+        commands: &[pb::BaseCommand],
+        handle: ConsumerHandle,
+    ) -> Vec<u32> {
+        commands
+            .iter()
+            .filter(|c| c.r#type == pb::base_command::Type::Flow as i32)
+            .filter_map(|c| c.flow.as_ref())
+            .filter(|f| f.consumer_id == handle.0)
+            .map(|f| f.message_permits)
+            .collect()
+    }
+
+    /// Issue #936 (a), root cause: a PIP-307 `CommandCloseConsumer{Some(url)}` re-subscribes an
+    /// ESTABLISHED consumer in place, and a `CommandSubscribe` the broker never answers left it
+    /// at `flow_on_subscribe_ack` for the life of the connection — `handle_timeout` swept
+    /// `Ack`, `ProducerOpen` and `ConsumerSeek` only. The flow release rides that reply, so
+    /// `receive()` parked with no error, and every LATER close was refused an in-place
+    /// re-subscribe by `consumer_reattach_in_place_is_eligible`.
+    ///
+    /// The deadline turns that permanent wedge into one bounded ADR-0157 retry leg, and the
+    /// leg's own `Success` resumes the consumer.
+    #[test]
+    fn pending_consumer_subscribe_expires_into_a_bounded_retry_instead_of_wedging_the_consumer() {
+        let (mut conn, handle) = subscribe_deadline_connection(
+            "persistent://public/default/subscribe-deadline-936",
+            crate::OperationRetryConfig::default(),
+        );
+
+        // The broker closes the consumer on the LIVE socket, naming the broker that now owns
+        // the topic. The in-place re-subscribe goes out and the broker never answers it.
+        let t0 = Instant::now();
+        let resubscribe_rid = conn.peek_next_request_id_for_test();
+        conn.handle_bytes(
+            t0,
+            &close_consumer_frame_with_url(handle, Some("pulsar://other-broker:6650".to_owned())),
+        )
+        .expect("handle CommandCloseConsumer");
+        let resubscribe = drain_command_subscribe_for(&mut conn, handle)
+            .expect("the close must re-emit CommandSubscribe in place");
+        assert_eq!(resubscribe.request_id, resubscribe_rid);
+        assert!(conn.has_pending_request_for_test(RequestId(resubscribe_rid)));
+        assert_eq!(
+            conn.consumer_available_permits(handle),
+            0,
+            "the broker has no flow window for the re-created consumer yet"
+        );
+
+        // The request is unstamped, so `poll_timeout` asks for an immediate tick (the close
+        // frame's own instant, long past) rather than naming a deadline from a baseline that
+        // the request does not own.
+        assert_eq!(
+            conn.poll_timeout(),
+            Some(t0),
+            "an unstamped re-attach asks for one immediate tick"
+        );
+        // That first tick stamps it: the full `operation_timeout` runs from the tick, and the
+        // deadline is EARLIER than the keepalive deadline, so only the new arm can produce it.
+        let first_tick = t0 + Duration::from_millis(20);
+        conn.handle_timeout(first_tick);
+        let deadline = crate::time::deadline_with_clamp(first_tick, SUBSCRIBE_DEADLINE_TIMEOUT);
+        assert_eq!(
+            conn.poll_timeout(),
+            Some(deadline),
+            "poll_timeout must surface the pending subscribe's deadline so the sweep fires \
+             deterministically instead of riding an unrelated tick"
+        );
+
+        // One millisecond before it, nothing happens.
+        conn.handle_timeout(
+            deadline
+                .checked_sub(Duration::from_millis(1))
+                .expect("the deadline is far enough past the process epoch to step back from"),
+        );
+        assert!(conn.has_pending_request_for_test(RequestId(resubscribe_rid)));
+        assert_eq!(conn.consumer_transient_subscribe_attempts(handle), 0);
+
+        // The deadline fires.
+        conn.handle_timeout(deadline);
+        assert!(
+            !conn.has_pending_request_for_test(RequestId(resubscribe_rid)),
+            "the expired subscribe must leave `pending_requests`, or `poll_timeout` would keep \
+             returning an elapsed instant and spin the driver loop"
+        );
+        assert_eq!(
+            conn.consumer_transient_subscribe_attempts(handle),
+            1,
+            "the expiry consumes exactly one attempt"
+        );
+        {
+            let slot = conn
+                .consumer(handle)
+                .expect("the slot survives a retryable expiry");
+            let consumer = slot.state.lock();
+            assert!(
+                !consumer.closed,
+                "a retryable expiry must not close the consumer"
+            );
+            assert!(consumer.terminal_failure.is_none());
+            assert!(
+                consumer.flow_on_subscribe_ack
+                    && consumer.flow_on_subscribe_ack_request == Some(RequestId(resubscribe_rid)),
+                "the expired generation stays the retry leg's liveness token"
+            );
+            assert_eq!(
+                consumer.last_subscribe_error,
+                Some((
+                    CONSUMER_SUBSCRIBE_TIMEOUT_CODE,
+                    CONSUMER_SUBSCRIBE_TIMEOUT_MESSAGE.to_owned()
+                )),
+                "the expiry records its own diagnostic rather than a stale broker one"
+            );
+        }
+        // Read the queue directly: `poll_event` would take the transient event AND its paired
+        // driver retry with it (the documented pairing).
+        assert!(
+            conn.events.iter().any(|event| matches!(
+                event,
+                ConnectionEvent::SubscribeFailedTransient { handle: h, code, message }
+                    if *h == handle
+                        && *code == CONSUMER_SUBSCRIBE_TIMEOUT_CODE
+                        && message == CONSUMER_SUBSCRIBE_TIMEOUT_MESSAGE
+            )),
+            "the public transient twin is raised for the expiry"
+        );
+
+        // The runtime-facing half of the retry: the generation-correlated leg, carrying the
+        // expired request id.
+        assert!(
+            matches!(
+                conn.poll_driver_retry(),
+                Some(crate::DriverRetry::Consumer {
+                    handle: retry_handle,
+                    failed_request_id,
+                    code,
+                    ref message,
+                    attempts: 1,
+                    ..
+                }) if retry_handle == handle
+                    && failed_request_id == RequestId(resubscribe_rid)
+                    && code == CONSUMER_SUBSCRIBE_TIMEOUT_CODE
+                    && message == CONSUMER_SUBSCRIBE_TIMEOUT_MESSAGE
+            ),
+            "an expiry arms the ADR-0157 retry leg"
+        );
+
+        // And that leg can actually fire: this is why the expiry LEAVES the subscribe
+        // generation at the expired request id.
+        assert!(
+            conn.consumer_subscribe_retry_is_current(handle, RequestId(resubscribe_rid)),
+            "the armed leg must still own the consumer's subscribe generation"
+        );
+        let retry_rid = conn.peek_next_request_id_for_test();
+        assert_eq!(
+            conn.retry_consumer_subscribe_if_current(handle, RequestId(resubscribe_rid)),
+            Some(RequestId(retry_rid)),
+            "the leg re-emits CommandSubscribe under a fresh request id"
+        );
+        let retried = drain_command_subscribe_for(&mut conn, handle)
+            .expect("the retry re-emits CommandSubscribe");
+        assert_eq!(retried.request_id, retry_rid);
+
+        // The broker answers THIS one: the flow window is granted and receive resumes.
+        feed_subscribe_success_at(&mut conn, retry_rid, deadline + Duration::from_secs(1));
+        assert_eq!(
+            conn.consumer_available_permits(handle),
+            SUBSCRIBE_DEADLINE_QUEUE as u32,
+            "the retry's own reply releases the initial flow"
+        );
+        assert_eq!(
+            conn.consumer_transient_subscribe_attempts(handle),
+            0,
+            "a successful attachment clears the attempt budget"
+        );
+        let slot = conn.consumer(handle).expect("slot");
+        let consumer = slot.state.lock();
+        assert!(!consumer.flow_on_subscribe_ack);
+        assert_eq!(consumer.flow_on_subscribe_ack_request, None);
+    }
+
+    /// Issue #936 (b): with the opt-in `established_reattach_limit` exhausted, the expiry
+    /// terminalizes the consumer through the policy point instead of arming a leg nobody
+    /// would honour, and a parked `receive()` is woken to read the typed failure rather than
+    /// waiting forever.
+    #[test]
+    fn pending_consumer_subscribe_terminalizes_once_the_established_reattach_limit_is_exhausted() {
+        let (mut conn, handle) = subscribe_deadline_connection(
+            "persistent://public/default/subscribe-deadline-936-exhausted",
+            crate::OperationRetryConfig::default(),
+        );
+        conn.set_established_reattach_limit(Some(0));
+        let parked =
+            std::sync::Arc::new(ReattachCountingWake(std::sync::atomic::AtomicUsize::new(0)));
+        let slot = conn.consumer(handle).expect("slot").clone();
+        slot.state
+            .lock()
+            .register_receive_waker(std::sync::Arc::clone(&parked).into());
+
+        let t0 = Instant::now();
+        let resubscribe_rid = conn.peek_next_request_id_for_test();
+        conn.handle_bytes(
+            t0,
+            &close_consumer_frame_with_url(handle, Some("pulsar://other-broker:6650".to_owned())),
+        )
+        .expect("handle CommandCloseConsumer");
+        let _ = drain_outbound_commands(&mut conn);
+        while conn.poll_event().is_some() {}
+
+        conn.handle_timeout(t0);
+        conn.handle_timeout(crate::time::deadline_with_clamp(
+            t0,
+            SUBSCRIBE_DEADLINE_TIMEOUT,
+        ));
+
+        assert!(
+            !conn.has_pending_request_for_test(RequestId(resubscribe_rid)),
+            "the expired subscribe leaves `pending_requests` on the terminal path too"
+        );
+        assert_eq!(
+            parked.0.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the parked receive is woken exactly once"
+        );
+        assert!(conn.consumer_handle_is_terminal(handle));
+        assert_eq!(
+            conn.consumer_terminal_failure(handle),
+            Some(crate::TerminalFailure::new(
+                crate::TerminalFailureKind::ReattachLimitExceeded,
+                CONSUMER_SUBSCRIBE_TIMEOUT_CODE,
+                CONSUMER_SUBSCRIBE_TIMEOUT_MESSAGE,
+            ))
+        );
+        assert_eq!(
+            slot.terminal_failure(),
+            conn.consumer_terminal_failure(handle)
+        );
+        assert!(
+            conn.poll_driver_retry().is_none(),
+            "an exhausted budget must not arm another retry leg"
+        );
+        assert!(
+            !conn.consumer_subscribe_retry_is_current(handle, RequestId(resubscribe_rid)),
+            "a terminalized consumer owns no subscribe generation"
+        );
+        let failed = std::iter::from_fn(|| conn.poll_event()).find_map(|event| match event {
+            ConnectionEvent::SubscribeFailed {
+                handle: h,
+                code,
+                message,
+            } if h == handle => Some((code, message)),
+            _ => None,
+        });
+        assert_eq!(
+            failed,
+            Some((
+                CONSUMER_SUBSCRIBE_TIMEOUT_CODE,
+                CONSUMER_SUBSCRIBE_TIMEOUT_MESSAGE.to_owned()
+            ))
+        );
+        assert_eq!(
+            conn.poll_timeout(),
+            Some(crate::time::deadline_with_clamp(
+                t0,
+                Duration::from_secs(30)
+            )),
+            "with the subscribe gone only the keepalive deadline remains armed"
+        );
+    }
+
+    /// Issue #936 (c): a FIRST subscribe belongs to the routing-aware client open loop, which
+    /// bounds it with its own provider-backed `operation_timeout` timer. Its `last_activity`
+    /// baseline can legitimately be a whole keepalive interval old (`subscribe` is
+    /// user-driven, not frame-driven), so the connection arms no deadline for it.
+    #[test]
+    fn unanswered_first_consumer_subscribe_arms_no_connection_deadline() {
+        let mut conn = Connection::new(
+            ConnectionConfig {
+                operation_timeout: SUBSCRIBE_DEADLINE_TIMEOUT,
+                ..ConnectionConfig::default()
+            },
+            std::sync::Arc::new(std::time::SystemTime::now),
+        );
+        conn.begin_handshake().expect("handshake");
+        let t0 = Instant::now();
+        conn.handle_bytes(t0, &handshake_response_bytes())
+            .expect("handle handshake");
+        while conn.poll_event().is_some() {}
+        let rid = conn.peek_next_request_id_for_test();
+        let handle = conn.subscribe(SubscribeRequest {
+            topic: "persistent://public/default/subscribe-deadline-936-first".to_owned(),
+            subscription: "first".to_owned(),
+            sub_type: pb::command_subscribe::SubType::Exclusive,
+            ..Default::default()
+        });
+        let _ = drain_outbound_commands(&mut conn);
+        assert_eq!(
+            conn.poll_timeout(),
+            Some(crate::time::deadline_with_clamp(
+                t0,
+                Duration::from_secs(30)
+            )),
+            "a first subscribe contributes no deadline of its own"
+        );
+
+        conn.handle_timeout(crate::time::deadline_with_clamp(
+            t0,
+            SUBSCRIBE_DEADLINE_TIMEOUT,
+        ));
+
+        assert!(
+            conn.has_pending_request_for_test(RequestId(rid)),
+            "the open loop, not the connection, bounds a first subscribe"
+        );
+        assert_eq!(conn.consumer_transient_subscribe_attempts(handle), 0);
+        assert!(conn.poll_driver_retry().is_none());
+        assert!(conn.poll_event().is_none());
+    }
+
+    /// Issue #936 (d): a reply that finally arrives for the expired request finds no pending
+    /// request and is ignored by both the `Success` and the `Error` arm. It can neither
+    /// release a SECOND initial flow nor fail the retry that replaced it.
+    #[test]
+    fn late_reply_to_an_expired_consumer_subscribe_is_ignored() {
+        let (mut conn, handle) = subscribe_deadline_connection(
+            "persistent://public/default/subscribe-deadline-936-late",
+            crate::OperationRetryConfig::default(),
+        );
+        let t0 = Instant::now();
+        let expired_rid = conn.peek_next_request_id_for_test();
+        conn.handle_bytes(
+            t0,
+            &close_consumer_frame_with_url(handle, Some("pulsar://other-broker:6650".to_owned())),
+        )
+        .expect("handle CommandCloseConsumer");
+        let _ = drain_outbound_commands(&mut conn);
+        conn.handle_timeout(t0);
+        let deadline = crate::time::deadline_with_clamp(t0, SUBSCRIBE_DEADLINE_TIMEOUT);
+        conn.handle_timeout(deadline);
+        assert!(matches!(
+            conn.poll_driver_retry(),
+            Some(crate::DriverRetry::Consumer { failed_request_id, .. })
+                if failed_request_id == RequestId(expired_rid)
+        ));
+        let retry_rid = conn
+            .retry_consumer_subscribe_if_current(handle, RequestId(expired_rid))
+            .expect("the leg re-issues the subscribe");
+        let _ = drain_outbound_commands(&mut conn);
+        while conn.poll_event().is_some() {}
+
+        // The broker's answer to the EXPIRED request arrives, then an error for it.
+        let late = deadline + Duration::from_secs(1);
+        feed_subscribe_success_at(&mut conn, expired_rid, late);
+        let after_success = drain_outbound_commands(&mut conn);
+        assert_eq!(
+            subscribe_deadline_flow_grants(&after_success, handle),
+            Vec::<u32>::new(),
+            "a late Success must not release the initial flow"
+        );
+        feed_reattach_error(
+            &mut conn,
+            RequestId(expired_rid),
+            pb::ServerError::ServiceNotReady,
+        );
+        assert!(
+            conn.poll_driver_retry().is_none(),
+            "a late Error must not arm another retry leg"
+        );
+        assert!(
+            std::iter::from_fn(|| conn.poll_event()).all(|event| !matches!(
+                event,
+                ConnectionEvent::SubscribeFailed { .. }
+                    | ConnectionEvent::SubscribeFailedTransient { .. }
+                    | ConnectionEvent::SubscribeAcked { .. }
+            )),
+            "neither late reply surfaces a subscribe event"
+        );
+        assert_eq!(
+            conn.consumer_transient_subscribe_attempts(handle),
+            1,
+            "the late replies leave the attempt count at the expiry's one"
+        );
+        assert!(
+            conn.has_pending_request_for_test(retry_rid),
+            "the replacement request is still pending"
+        );
+        {
+            let slot = conn.consumer(handle).expect("slot");
+            let consumer = slot.state.lock();
+            assert!(consumer.flow_on_subscribe_ack);
+            assert_eq!(consumer.flow_on_subscribe_ack_request, Some(retry_rid));
+        }
+        assert_eq!(conn.consumer_available_permits(handle), 0);
+
+        // The replacement's own reply releases the flow exactly once.
+        feed_subscribe_success_at(&mut conn, retry_rid.0, late + Duration::from_secs(1));
+        assert_eq!(
+            subscribe_deadline_flow_grants(&drain_outbound_commands(&mut conn), handle),
+            vec![SUBSCRIBE_DEADLINE_QUEUE as u32]
+        );
+    }
+
+    /// Issue #936 / ADR-0158, the stamping mechanism itself. A re-attach subscribe is emitted
+    /// unstamped, so until a tick stamps it `poll_timeout` asks for ONE immediate wake (an
+    /// instant that has already passed, the last decoded frame's), the first `handle_timeout`
+    /// stamps it with its own `now`, and from then on `poll_timeout` names the stamp plus
+    /// `operation_timeout` and asks for nothing earlier: a second tick re-stamps nothing and
+    /// the immediate wake cannot repeat, so the driver never busy-loops on it.
+    #[test]
+    fn unstamped_consumer_subscribe_asks_for_one_immediate_tick_and_is_stamped_once() {
+        let (mut conn, handle) = subscribe_deadline_connection(
+            "persistent://public/default/subscribe-deadline-936-stamp",
+            crate::OperationRetryConfig::default(),
+        );
+        let keepalive_only = conn.poll_timeout();
+        let t0 = Instant::now();
+        let rid = RequestId(conn.peek_next_request_id_for_test());
+        conn.handle_bytes(
+            t0,
+            &close_consumer_frame_with_url(handle, Some("pulsar://other-broker:6650".to_owned())),
+        )
+        .expect("handle CommandCloseConsumer");
+        let _ = drain_outbound_commands(&mut conn);
+        assert!(conn.has_pending_request_for_test(rid));
+        assert_ne!(keepalive_only, Some(t0));
+        assert_eq!(
+            conn.poll_timeout(),
+            Some(t0),
+            "before any tick the request is unstamped: one immediate wake, already past"
+        );
+
+        // The driver's tick lands well after the emit; the deadline runs from the tick.
+        let tick = t0 + Duration::from_secs(2);
+        conn.handle_timeout(tick);
+        let deadline = crate::time::deadline_with_clamp(tick, SUBSCRIBE_DEADLINE_TIMEOUT);
+        assert_eq!(
+            conn.poll_timeout(),
+            Some(deadline),
+            "stamped by the tick, not by the instant of the last frame"
+        );
+        assert!(conn.has_pending_request_for_test(rid));
+
+        // A later tick does not move the stamp, and nothing earlier than the deadline is asked.
+        conn.handle_timeout(tick + Duration::from_secs(1));
+        assert_eq!(
+            conn.poll_timeout(),
+            Some(deadline),
+            "the stamp is written once"
+        );
+        assert!(conn.has_pending_request_for_test(rid));
+        assert_eq!(conn.consumer_transient_subscribe_attempts(handle), 0);
+    }
+
+    /// Issue #936, the stale-baseline regression: the retry leg re-issues the subscribe only
+    /// after its back-off, and a connection that stays silent that long has a `last_activity`
+    /// older than `operation_timeout`. A deadline measured from `last_activity` was then already
+    /// elapsed at the instant of the emit, so the very next tick expired the request before the
+    /// broker could answer it, the broker's `Success` found no pending request, and the consumer
+    /// livelocked through one expiry per back-off for ever. The deadline is measured from the
+    /// emit's own first tick instead, so a re-issue the broker answers promptly is never expired.
+    #[test]
+    fn reissued_consumer_subscribe_is_not_expired_before_the_broker_can_answer_it() {
+        let (mut conn, handle) = subscribe_deadline_connection(
+            "persistent://public/default/subscribe-deadline-936-stale-baseline",
+            crate::OperationRetryConfig::default(),
+        );
+        let t0 = Instant::now();
+        let expired_rid = RequestId(conn.peek_next_request_id_for_test());
+        conn.handle_bytes(
+            t0,
+            &close_consumer_frame_with_url(handle, Some("pulsar://other-broker:6650".to_owned())),
+        )
+        .expect("handle CommandCloseConsumer");
+        let _ = drain_outbound_commands(&mut conn);
+        // The driver's first tick after the emit, then the deadline itself.
+        conn.handle_timeout(t0);
+        let deadline = crate::time::deadline_with_clamp(t0, SUBSCRIBE_DEADLINE_TIMEOUT);
+        conn.handle_timeout(deadline);
+        assert!(!conn.has_pending_request_for_test(expired_rid));
+        assert!(matches!(
+            conn.poll_driver_retry(),
+            Some(crate::DriverRetry::Consumer { failed_request_id, .. })
+                if failed_request_id == expired_rid
+        ));
+
+        // The leg's back-off (longer than `operation_timeout`) elapses with the connection
+        // silent, then the leg re-issues the subscribe.
+        let reissued_at = deadline + Duration::from_secs(8);
+        let retry_rid = conn
+            .retry_consumer_subscribe_if_current(handle, expired_rid)
+            .expect("the leg owns the subscribe generation");
+        let _ = drain_outbound_commands(&mut conn);
+
+        // The driver's next tick lands a millisecond after the emit: the request is far from
+        // its own `operation_timeout` and must survive it.
+        conn.handle_timeout(reissued_at + Duration::from_millis(1));
+        assert!(
+            conn.has_pending_request_for_test(retry_rid),
+            "a re-issued subscribe was expired by a deadline measured from a frame decoded \
+             before its back-off, so the broker's answer would find nothing pending"
+        );
+        assert_eq!(
+            conn.consumer_transient_subscribe_attempts(handle),
+            1,
+            "the tick after the re-issue spent no second attempt"
+        );
+        assert!(conn.poll_driver_retry().is_none());
+
+        // The broker answers it promptly: the consumer re-attaches.
+        feed_subscribe_success_at(
+            &mut conn,
+            retry_rid.0,
+            reissued_at + Duration::from_millis(100),
+        );
+        assert_eq!(
+            subscribe_deadline_flow_grants(&drain_outbound_commands(&mut conn), handle),
+            vec![SUBSCRIBE_DEADLINE_QUEUE as u32],
+            "the answered re-issue releases the initial flow"
+        );
+        assert_eq!(conn.consumer_transient_subscribe_attempts(handle), 0);
+    }
+
+    /// Issue #936 (d), the window ADR-0158 itself owns: the broker's replies to the EXPIRED
+    /// request arrive BETWEEN the expiry and the retry leg's re-issue, while the leg is still
+    /// backing off. Nothing is pending then, so the late `Success` must not release the initial
+    /// flow (the retry owns that release), the late `Error` must not arm a second leg, neither
+    /// may leave an outcome behind, and the armed leg must still fire afterwards.
+    #[test]
+    fn late_replies_during_the_backoff_of_an_expired_consumer_subscribe_are_ignored() {
+        let (mut conn, handle) = subscribe_deadline_connection(
+            "persistent://public/default/subscribe-deadline-936-backoff-late",
+            crate::OperationRetryConfig::default(),
+        );
+        let t0 = Instant::now();
+        let expired_rid = RequestId(conn.peek_next_request_id_for_test());
+        conn.handle_bytes(
+            t0,
+            &close_consumer_frame_with_url(handle, Some("pulsar://other-broker:6650".to_owned())),
+        )
+        .expect("handle CommandCloseConsumer");
+        let _ = drain_outbound_commands(&mut conn);
+        conn.handle_timeout(t0);
+        let deadline = crate::time::deadline_with_clamp(t0, SUBSCRIBE_DEADLINE_TIMEOUT);
+        conn.handle_timeout(deadline);
+        assert!(matches!(
+            conn.poll_driver_retry(),
+            Some(crate::DriverRetry::Consumer { failed_request_id, attempts: 1, .. })
+                if failed_request_id == expired_rid
+        ));
+        while conn.poll_event().is_some() {}
+        let parked =
+            std::sync::Arc::new(ReattachCountingWake(std::sync::atomic::AtomicUsize::new(0)));
+        conn.consumer(handle)
+            .expect("slot")
+            .state
+            .lock()
+            .register_receive_waker(std::sync::Arc::clone(&parked).into());
+
+        // The leg is backing off. The broker finally answers the expired request, then rejects it.
+        let during_backoff = deadline + Duration::from_secs(1);
+        feed_subscribe_success_at(&mut conn, expired_rid.0, during_backoff);
+        assert_eq!(
+            subscribe_deadline_flow_grants(&drain_outbound_commands(&mut conn), handle),
+            Vec::<u32>::new(),
+            "a late Success released the initial flow the retry owns"
+        );
+        feed_reattach_error(&mut conn, expired_rid, pb::ServerError::ServiceNotReady);
+        assert!(
+            conn.poll_driver_retry().is_none(),
+            "a late Error armed a second retry leg"
+        );
+        assert!(
+            conn.take_outcome(PendingOpKey::Request(expired_rid))
+                .is_none(),
+            "a late reply left an outcome nobody will take"
+        );
+        assert!(
+            std::iter::from_fn(|| conn.poll_event()).all(|event| !matches!(
+                event,
+                ConnectionEvent::SubscribeFailed { .. }
+                    | ConnectionEvent::SubscribeFailedTransient { .. }
+                    | ConnectionEvent::SubscribeAcked { .. }
+            )),
+            "a late reply surfaced a subscribe event"
+        );
+        assert_eq!(
+            conn.consumer_transient_subscribe_attempts(handle),
+            1,
+            "the late replies left the attempt count at the expiry's one"
+        );
+        assert_eq!(conn.consumer_available_permits(handle), 0);
+        assert_eq!(
+            parked.0.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a late reply woke a parked receive"
+        );
+        {
+            let slot = conn.consumer(handle).expect("slot");
+            let consumer = slot.state.lock();
+            assert!(
+                consumer.flow_on_subscribe_ack
+                    && consumer.flow_on_subscribe_ack_request == Some(expired_rid),
+                "the expired generation must stay the armed leg's liveness token"
+            );
+        }
+
+        // The armed leg still fires, and its own answer releases the flow exactly once.
+        let retry_rid = conn
+            .retry_consumer_subscribe_if_current(handle, expired_rid)
+            .expect("the leg still owns the subscribe generation");
+        let _ = drain_outbound_commands(&mut conn);
+        feed_subscribe_success_at(
+            &mut conn,
+            retry_rid.0,
+            during_backoff + Duration::from_secs(1),
+        );
+        assert_eq!(
+            subscribe_deadline_flow_grants(&drain_outbound_commands(&mut conn), handle),
+            vec![SUBSCRIBE_DEADLINE_QUEUE as u32]
+        );
+    }
+
+    /// Issue #936 (d), the `CommandError` half of the same window, on its own so that the
+    /// `Success` half cannot mask it: a retryable error for the EXPIRED request, arriving while
+    /// the leg is backing off, finds nothing pending and arms no second leg, spends no second
+    /// attempt, and leaves the first leg able to fire.
+    #[test]
+    fn late_error_during_the_backoff_of_an_expired_consumer_subscribe_arms_no_second_leg() {
+        let (mut conn, handle) = subscribe_deadline_connection(
+            "persistent://public/default/subscribe-deadline-936-backoff-error",
+            crate::OperationRetryConfig::default(),
+        );
+        let t0 = Instant::now();
+        let expired_rid = RequestId(conn.peek_next_request_id_for_test());
+        conn.handle_bytes(
+            t0,
+            &close_consumer_frame_with_url(handle, Some("pulsar://other-broker:6650".to_owned())),
+        )
+        .expect("handle CommandCloseConsumer");
+        let _ = drain_outbound_commands(&mut conn);
+        conn.handle_timeout(t0);
+        let deadline = crate::time::deadline_with_clamp(t0, SUBSCRIBE_DEADLINE_TIMEOUT);
+        conn.handle_timeout(deadline);
+        assert!(matches!(
+            conn.poll_driver_retry(),
+            Some(crate::DriverRetry::Consumer { failed_request_id, attempts: 1, .. })
+                if failed_request_id == expired_rid
+        ));
+        while conn.poll_event().is_some() {}
+
+        feed_reattach_error(&mut conn, expired_rid, pb::ServerError::ServiceNotReady);
+
+        assert!(
+            conn.poll_driver_retry().is_none(),
+            "a late Error armed a second retry leg"
+        );
+        assert_eq!(
+            conn.consumer_transient_subscribe_attempts(handle),
+            1,
+            "a late Error spent a second attempt"
+        );
+        assert!(
+            std::iter::from_fn(|| conn.poll_event()).all(|event| !matches!(
+                event,
+                ConnectionEvent::SubscribeFailed { .. }
+                    | ConnectionEvent::SubscribeFailedTransient { .. }
+            )),
+            "a late Error surfaced a subscribe failure"
+        );
+        assert!(
+            conn.retry_consumer_subscribe_if_current(handle, expired_rid)
+                .is_some(),
+            "the first leg still owns the subscribe generation"
+        );
+    }
+
+    /// Issue #936 / ADR-0158 on the other attach a connection emits for an established
+    /// consumer: the post-seek re-subscribe an awaiting seek future owns (`NotifyWaiter`, so
+    /// the consumer's `subscribe_waiter_request` rather than `flow_on_subscribe_ack` is the
+    /// generation token). An unanswered one expires into one bounded retry leg, and the leg's
+    /// own answer completes the waiter the seek future is parked on.
+    #[test]
+    fn unanswered_post_seek_resubscribe_expires_into_a_bounded_retry() {
+        let (mut conn, handle) = subscribe_deadline_connection(
+            "persistent://public/default/subscribe-deadline-936-seek",
+            crate::OperationRetryConfig::default(),
+        );
+        let t0 = Instant::now();
+        let seek_rid = conn.seek(handle, SeekTarget::MessageId(MessageId::EARLIEST));
+        let _ = drain_outbound_commands(&mut conn);
+        feed_subscribe_success_at(&mut conn, seek_rid.0, t0);
+        let resubscribe_rid = conn
+            .resubscribe_consumer_after_seek(handle)
+            .expect("the seek future re-attaches the consumer");
+        let _ = drain_outbound_commands(&mut conn);
+        while conn.poll_event().is_some() {}
+        assert!(
+            conn.consumer_subscribe_retry_is_current(handle, resubscribe_rid),
+            "the waiter token makes the post-seek re-subscribe the current generation"
+        );
+
+        conn.handle_timeout(t0);
+        let deadline = crate::time::deadline_with_clamp(t0, SUBSCRIBE_DEADLINE_TIMEOUT);
+        conn.handle_timeout(
+            deadline
+                .checked_sub(Duration::from_millis(1))
+                .expect("the deadline is far enough past the process epoch to step back from"),
+        );
+        assert!(conn.has_pending_request_for_test(resubscribe_rid));
+        conn.handle_timeout(deadline);
+
+        assert!(
+            !conn.has_pending_request_for_test(resubscribe_rid),
+            "the unanswered post-seek re-subscribe expired"
+        );
+        assert_eq!(conn.consumer_transient_subscribe_attempts(handle), 1);
+        assert!(
+            matches!(
+                conn.poll_driver_retry(),
+                Some(crate::DriverRetry::Consumer { failed_request_id, attempts: 1, .. })
+                    if failed_request_id == resubscribe_rid
+            ),
+            "the expiry armed the ADR-0157 retry leg"
+        );
+        while conn.poll_event().is_some() {}
+        let retry_rid = conn
+            .retry_consumer_subscribe_if_current(handle, resubscribe_rid)
+            .expect("the leg owns the waiter's generation");
+        let _ = drain_outbound_commands(&mut conn);
+        feed_subscribe_success_at(
+            &mut conn,
+            retry_rid.0,
+            deadline + Duration::from_millis(100),
+        );
+        assert!(
+            std::iter::from_fn(|| conn.poll_event()).any(
+                |event| matches!(event, ConnectionEvent::SubscribeAcked { handle: h } if h == handle)
+            ),
+            "the retry's answer completes the waiter the seek future is parked on"
+        );
+        assert_eq!(
+            subscribe_deadline_flow_grants(&drain_outbound_commands(&mut conn), handle),
+            Vec::<u32>::new(),
+            "the awaiting seek future, not the connection, grants the flow"
+        );
+        assert_eq!(conn.consumer_transient_subscribe_attempts(handle), 0);
+    }
+
+    /// Issue #936 / ADR-0158 on the reconnect rebuild: a new session re-sends every consumer's
+    /// `CommandSubscribe` through `rebuild_consumers`, and a broker that never answers one used
+    /// to leave the consumer at `flow_on_subscribe_ack` on the fresh session too. The rebuilt
+    /// request is an established consumer's re-attach, so it expires into the same bounded leg.
+    #[test]
+    fn unanswered_rebuilt_consumer_subscribe_after_a_reset_expires_into_a_bounded_retry() {
+        let (mut conn, handle) = subscribe_deadline_connection(
+            "persistent://public/default/subscribe-deadline-936-rebuild",
+            crate::OperationRetryConfig::default(),
+        );
+        conn.reset();
+        conn.begin_handshake().expect("re-handshake");
+        let t1 = Instant::now();
+        conn.handle_bytes(t1, &handshake_response_bytes())
+            .expect("handle reconnect");
+        let _ = drain_outbound_commands(&mut conn);
+        while conn.poll_event().is_some() {}
+        let rebuilt = conn.rebuild_consumers();
+        assert_eq!(rebuilt.len(), 1);
+        let rebuilt_rid = rebuilt[0];
+        let _ = drain_outbound_commands(&mut conn);
+
+        conn.handle_timeout(t1);
+        let deadline = crate::time::deadline_with_clamp(t1, SUBSCRIBE_DEADLINE_TIMEOUT);
+        conn.handle_timeout(
+            deadline
+                .checked_sub(Duration::from_millis(1))
+                .expect("the deadline is far enough past the process epoch to step back from"),
+        );
+        assert!(conn.has_pending_request_for_test(rebuilt_rid));
+        conn.handle_timeout(deadline);
+
+        assert!(
+            !conn.has_pending_request_for_test(rebuilt_rid),
+            "the unanswered rebuild subscribe expired on the fresh session"
+        );
+        assert_eq!(conn.consumer_transient_subscribe_attempts(handle), 1);
+        assert!(matches!(
+            conn.poll_driver_retry(),
+            Some(crate::DriverRetry::Consumer { failed_request_id, attempts: 1, .. })
+                if failed_request_id == rebuilt_rid
+        ));
+        let retry_rid = conn
+            .retry_consumer_subscribe_if_current(handle, rebuilt_rid)
+            .expect("the leg owns the rebuilt generation");
+        let _ = drain_outbound_commands(&mut conn);
+        feed_subscribe_success_at(
+            &mut conn,
+            retry_rid.0,
+            deadline + Duration::from_millis(100),
+        );
+        assert_eq!(
+            subscribe_deadline_flow_grants(&drain_outbound_commands(&mut conn), handle),
+            vec![SUBSCRIBE_DEADLINE_QUEUE as u32],
+            "the retry's answer releases the initial flow on the new session"
+        );
+    }
+
+    /// Issue #936: while an in-place re-subscribe is unanswered the next broker close is
+    /// refused (a second `CommandSubscribe` for the same id would leave one of the two
+    /// `Success` replies unmatched and the flow gate stuck). That refusal lasts through the
+    /// expiry — the leg's own re-issue is the pending attach then — and ends when the retry
+    /// is answered, after which a later close re-subscribes in place again.
+    #[test]
+    fn broker_close_during_an_unanswered_resubscribe_is_refused_until_the_retry_is_acked() {
+        let (mut conn, handle) = subscribe_deadline_connection(
+            "persistent://public/default/subscribe-deadline-936-refused",
+            crate::OperationRetryConfig::default(),
+        );
+        let t0 = Instant::now();
+        conn.handle_bytes(
+            t0,
+            &close_consumer_frame_with_url(handle, Some("pulsar://other-broker:6650".to_owned())),
+        )
+        .expect("handle first CommandCloseConsumer");
+        assert!(drain_command_subscribe_for(&mut conn, handle).is_some());
+
+        conn.handle_bytes(t0, &close_consumer_frame_with_url(handle, None))
+            .expect("handle second CommandCloseConsumer");
+        assert!(
+            drain_command_subscribe_for(&mut conn, handle).is_none(),
+            "a close while a re-attach is pending is refused an in-place re-subscribe"
+        );
+
+        let expired_rid = RequestId(conn.peek_next_request_id_for_test() - 1);
+        conn.handle_timeout(t0);
+        let deadline = crate::time::deadline_with_clamp(t0, SUBSCRIBE_DEADLINE_TIMEOUT);
+        conn.handle_timeout(deadline);
+        assert!(
+            !conn.has_pending_request_for_test(expired_rid),
+            "the unanswered re-subscribe expires instead of lingering"
+        );
+        let retry_rid = conn
+            .retry_consumer_subscribe_if_current(handle, expired_rid)
+            .expect("the leg re-issues the subscribe");
+        let _ = drain_outbound_commands(&mut conn);
+        conn.handle_bytes(
+            deadline + Duration::from_secs(1),
+            &close_consumer_frame_with_url(handle, None),
+        )
+        .expect("handle third CommandCloseConsumer");
+        assert!(
+            drain_command_subscribe_for(&mut conn, handle).is_none(),
+            "the retry is the pending attach, so a close during it is refused too"
+        );
+
+        feed_subscribe_success_at(&mut conn, retry_rid.0, deadline + Duration::from_secs(2));
+        let _ = drain_outbound_commands(&mut conn);
+        let next_rid = conn.peek_next_request_id_for_test();
+        conn.handle_bytes(
+            deadline + Duration::from_secs(3),
+            &close_consumer_frame_with_url(handle, Some("pulsar://other-broker:6650".to_owned())),
+        )
+        .expect("handle fourth CommandCloseConsumer");
+        assert_eq!(
+            drain_command_subscribe_for(&mut conn, handle).map(|sub| sub.request_id),
+            Some(next_rid),
+            "once the retry is answered a later close re-subscribes in place again"
+        );
+    }
+
+    /// Issue #936: only the consumer's CURRENT subscribe generation arms a deadline. A request
+    /// a retry has superseded stays pending (its late reply is still correlated and ignored by
+    /// the currency check) but arms nothing, so one unanswered attach spends ONE attempt, not
+    /// one per request that ever carried its handle.
+    #[test]
+    fn superseded_consumer_subscribe_arms_no_deadline() {
+        let (mut conn, handle) = subscribe_deadline_connection(
+            "persistent://public/default/subscribe-deadline-936-superseded",
+            crate::OperationRetryConfig::default(),
+        );
+        let t0 = Instant::now();
+        let superseded_rid = conn.peek_next_request_id_for_test();
+        conn.handle_bytes(
+            t0,
+            &close_consumer_frame_with_url(handle, Some("pulsar://other-broker:6650".to_owned())),
+        )
+        .expect("handle CommandCloseConsumer");
+        let current_rid = conn
+            .retry_consumer_subscribe(handle)
+            .expect("a retry supersedes the in-place re-subscribe");
+        let _ = drain_outbound_commands(&mut conn);
+        assert!(conn.has_pending_request_for_test(RequestId(superseded_rid)));
+
+        conn.handle_timeout(t0);
+        conn.handle_timeout(crate::time::deadline_with_clamp(
+            t0,
+            SUBSCRIBE_DEADLINE_TIMEOUT,
+        ));
+
+        assert!(
+            conn.has_pending_request_for_test(RequestId(superseded_rid)),
+            "the superseded request is not swept"
+        );
+        assert!(
+            !conn.has_pending_request_for_test(current_rid),
+            "the current generation is"
+        );
+        assert_eq!(conn.consumer_transient_subscribe_attempts(handle), 1);
     }
 
     /// #451: an `assigned_broker_service_url` on the close takes the SAME
