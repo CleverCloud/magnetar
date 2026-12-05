@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.2.1] - 2026-12-05
+
 ### Changed
 
 - **A broker close that names a new owner now logs at `WARN` instead of `DEBUG` when an established consumer is re-subscribed in place** ([#936](https://github.com/CleverCloud/magnetar/issues/936), [ADR-0158](specs/adr/0158-bound-a-pending-consumer-subscribe-by-operation-timeout.md)).
@@ -24,6 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   A first subscribe is unchanged: the client's open loop already bounds it.
   One re-attach stays unbounded: the connection-owned post-seek re-subscribe (a forgotten seek, or a rejected or timed-out seek that found the consumer torn down) of a zero-queue consumer, which is tracked in `docs/follow-ups.md` §35.
   No public API changed: the fix adds only private items to `magnetar-proto` and updates documentation on two public items (`ConnectionConfig::operation_timeout` and `ReattachFailureSource::OpenTimeout`), so it is a patch release.
+- **`pin-project-lite` 0.2.18 → 0.2.19** in both tracked lockfiles: 0.2.18 is yanked, which `cargo deny` reports and a `--locked` install resolves with a warning.
 
 ## [2.2.0] - 2026-12-02
 
@@ -1546,7 +1549,8 @@ See the [parity matrix](README.md#java-client-parity-matrix) for the per-feature
 - Exposed `tls_allow_insecure_connection` and `tls_hostname_verification_enable` for Java parity, and cleared cargo-audit advisories (`time` 0.3.45 CVE, `rustls-pemfile` unmaintained).
   (2a9fafb, abc7aad)
 
-[Unreleased]: https://github.com/CleverCloud/magnetar/compare/v2.2.0...HEAD
+[Unreleased]: https://github.com/CleverCloud/magnetar/compare/v2.2.1...HEAD
+[2.2.1]: https://github.com/CleverCloud/magnetar/releases/tag/v2.2.1
 [2.2.0]: https://github.com/CleverCloud/magnetar/releases/tag/v2.2.0
 [2.1.0]: https://github.com/CleverCloud/magnetar/releases/tag/v2.1.0
 [2.0.0]: https://github.com/CleverCloud/magnetar/releases/tag/v2.0.0
