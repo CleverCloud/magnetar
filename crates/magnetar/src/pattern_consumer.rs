@@ -1139,6 +1139,7 @@ where
             replicate_subscription_state: self.replicate_subscription_state,
             force_topic_creation: self.force_topic_creation,
             start_message_rollback_duration_sec: self.start_message_rollback_duration_sec,
+            start_message_ids: crate::consumer_template::StartMessageIds::default(),
         };
 
         // Held from here: a failed child subscribe below returns early and drops it, which
@@ -1392,6 +1393,7 @@ mod tests {
             replicate_subscription_state: None,
             force_topic_creation: None,
             start_message_rollback_duration_sec: None,
+            start_message_ids: crate::consumer_template::StartMessageIds::default(),
         };
         PatternConsumer {
             inner: Arc::new(Inner {

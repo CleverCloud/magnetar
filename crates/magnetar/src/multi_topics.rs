@@ -44,7 +44,7 @@ use tokio::sync::Notify;
 
 use crate::auto_update_task::{AutoUpdateTask, spawn_auto_update_task};
 use crate::client::{PulsarError, SeekTarget};
-use crate::consumer_template::ConsumerTemplate;
+use crate::consumer_template::{ConsumerTemplate, StartMessageIds};
 use crate::{ConsumerApi, Engine, PulsarClient, SubscribeApi};
 
 /// Multi-topics consumer. Each contained consumer subscribes to one topic; `receive()`
@@ -1000,6 +1000,8 @@ pub struct MultiTopicsConsumerBuilder<'a, E: Engine = crate::TokioEngine> {
     replicate_subscription_state: Option<bool>,
     force_topic_creation: Option<bool>,
     start_message_rollback_duration_sec: Option<u64>,
+    /// Per-child start ids (issue #945, ADR-0163).
+    start_message_ids: StartMessageIds,
     auto_update_partitions_interval: Option<Duration>,
     /// Base topic recorded for the partition-watcher when this builder is driven by
     /// [`crate::PartitionedConsumerBuilder`]. `None` for direct multi-topic use —
@@ -1053,6 +1055,7 @@ impl<'a, E: Engine> MultiTopicsConsumerBuilder<'a, E> {
             replicate_subscription_state: None,
             force_topic_creation: None,
             start_message_rollback_duration_sec: None,
+            start_message_ids: StartMessageIds::default(),
             auto_update_partitions_interval: None,
             auto_update_base_topic: None,
             listener: None,
@@ -1334,6 +1337,50 @@ impl<'a, E: Engine> MultiTopicsConsumerBuilder<'a, E> {
         self
     }
 
+    /// Start every child that has no topic-keyed id (see [`Self::topic_start_message_id`]) at
+    /// `id`, in place of [`Self::initial_position`]. Mirrors `ConsumerBuilder::start_message_id`
+    /// (issue #945, ADR-0163); the last call wins.
+    ///
+    /// A message id names a partition but not a topic, so this all-topics form is meant for the
+    /// [`MessageId::EARLIEST`] / [`MessageId::LATEST`] sentinels or for a set of non-partitioned
+    /// topics. An id naming a partition (`id.partition >= 0`) fails [`Self::subscribe`] with
+    /// [`PulsarError::Config`]: key it to its topic with [`Self::topic_start_message_id`].
+    ///
+    /// As for the single-topic consumer, the broker honours a start id only for a non-durable
+    /// subscription ([`Self::durable`]`(false)`), when it creates that subscription's cursor: a
+    /// durable subscription starts from its persisted cursor, or from the initial position when it
+    /// is new. A child re-subscribing after a reconnect sends its id again unless its subscription
+    /// is durable and was already attached.
+    #[must_use]
+    pub fn start_message_id(mut self, id: MessageId) -> Self {
+        self.start_message_ids.all_topics = Some(id);
+        self
+    }
+
+    /// Start the child (or children) of `topic` at `id` (issue #945, ADR-0163). `topic` must be
+    /// spelled as in [`Self::topics`], or be the base name of subscribed `<topic>-partition-<n>`
+    /// topics:
+    ///
+    /// - if `topic` is itself subscribed, its child starts at `id` as given;
+    /// - else, if `id.partition >= 0`, only the child of `<topic>-partition-<id.partition>` does;
+    /// - else (the [`MessageId::EARLIEST`] / [`MessageId::LATEST`] sentinels, or an id from a
+    ///   non-partitioned topic), every child of a `<topic>-partition-<n>` topic that has no
+    ///   partition-specific id does.
+    ///
+    /// A more specific id wins over a less specific one (a subscribed `topic` over a partition id
+    /// over a sentinel over [`Self::start_message_id`]); among equals the last call wins, so
+    /// calling it once per partition gives one id per partition. A topic added later with
+    /// [`MultiTopicsConsumer::add_topic`] follows the same rule.
+    ///
+    /// [`Self::subscribe`] fails with [`PulsarError::Config`], before any child subscribes, if
+    /// the id would reach no subscribed topic. See [`Self::start_message_id`] for when the broker
+    /// honours it and for reconnects.
+    #[must_use]
+    pub fn topic_start_message_id(mut self, topic: impl Into<String>, id: MessageId) -> Self {
+        self.start_message_ids.keyed.push((topic.into(), id));
+        self
+    }
+
     /// Enable a background timer that signals every `interval`, intended to drive
     /// re-checks of the topic's partition count. Mirrors Java
     /// `ConsumerBuilder#autoUpdatePartitionsInterval`.
@@ -1383,6 +1430,12 @@ where
 {
     /// Open every per-topic subscription concurrently. If any subscribe fails the others
     /// that already succeeded are torn down before the error is returned.
+    ///
+    /// # Errors
+    /// - [`PulsarError::Config`] if no subscription name or no topic was set, or if a
+    ///   [`Self::start_message_id`] / [`Self::topic_start_message_id`] id would reach no subscribed
+    ///   topic; no child is subscribed then.
+    /// - The first failed per-topic subscribe.
     pub async fn subscribe(
         self,
     ) -> Result<MultiTopicsConsumer<<E::ClientState as SubscribeApi>::Consumer>, PulsarError> {
@@ -1403,6 +1456,7 @@ where
                 "at least one topic is required".to_owned(),
             ));
         }
+        self.start_message_ids.validate(&self.topics)?;
 
         let template = ConsumerTemplate {
             subscription,
@@ -1431,6 +1485,7 @@ where
             replicate_subscription_state: self.replicate_subscription_state,
             force_topic_creation: self.force_topic_creation,
             start_message_rollback_duration_sec: self.start_message_rollback_duration_sec,
+            start_message_ids: self.start_message_ids,
         };
 
         // Subscribe sequentially — the first failure short-circuits, and on failure we close
@@ -1564,6 +1619,7 @@ mod tests {
             replicate_subscription_state: None,
             force_topic_creation: None,
             start_message_rollback_duration_sec: None,
+            start_message_ids: crate::consumer_template::StartMessageIds::default(),
         }
     }
 
