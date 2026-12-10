@@ -641,12 +641,22 @@ impl<'a, E: crate::Engine> ConsumerBuilder<'a, E> {
     }
 
     /// Mirrors Java `ConsumerBuilder#startMessageId`. Overrides the initial position with a
-    /// specific message id. Only honoured for fresh subscriptions — has no effect if the
-    /// subscription already has a persisted cursor.
+    /// specific message id. The broker honours it only for a non-durable subscription
+    /// ([`Self::durable`]`(false)`), when it creates that subscription's cursor: a durable
+    /// subscription starts from its persisted cursor, or from the initial position when it is new.
+    ///
+    /// For a partitioned topic use
+    /// [`crate::PartitionedConsumerBuilder::start_message_id`], which sends the id to its own
+    /// partition only (issue #945, ADR-0163).
     #[must_use]
     pub fn start_message_id(mut self, id: magnetar_proto::MessageId) -> Self {
         self.req.start_message_id = Some(id);
         self
+    }
+
+    /// The topic this builder subscribes to.
+    pub(crate) fn topic_name(&self) -> &str {
+        &self.req.topic
     }
 
     /// Mirrors Java `ConsumerBuilder#replicateSubscriptionState`. When `true`, the broker

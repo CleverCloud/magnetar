@@ -59,6 +59,8 @@ pub struct PartitionedConsumerBuilder<'a, E: Engine = crate::TokioEngine> {
     replicate_subscription_state: Option<bool>,
     force_topic_creation: Option<bool>,
     start_message_rollback_duration_sec: Option<u64>,
+    /// [`Self::start_message_id`] calls, in order (issue #945, ADR-0163).
+    start_message_ids: Vec<magnetar_proto::MessageId>,
     auto_update_partitions_interval: Option<std::time::Duration>,
     /// Optional push-delivery callback (Java `ConsumerBuilder#messageListener` at
     /// the partitioned scope). Set via [`Self::message_listener`] and subscribe via
@@ -106,6 +108,7 @@ impl<'a, E: Engine> PartitionedConsumerBuilder<'a, E> {
             replicate_subscription_state: None,
             force_topic_creation: None,
             start_message_rollback_duration_sec: None,
+            start_message_ids: Vec::new(),
             auto_update_partitions_interval: None,
             listener: None,
         }
@@ -366,6 +369,34 @@ impl<'a, E: Engine> PartitionedConsumerBuilder<'a, E> {
         self
     }
 
+    /// Start a partition at `id` instead of [`Self::initial_position`]. Mirrors
+    /// `ConsumerBuilder::start_message_id` (issue #945, ADR-0163).
+    ///
+    /// A message id belongs to one partition, named by `id.partition`:
+    ///
+    /// - `id.partition >= 0`: only partition `id.partition` subscribes at `id`; the others keep the
+    ///   initial position, or the sentinel below. Call it once per partition to resume every
+    ///   partition from its own saved id; for one partition, the last call wins.
+    /// - `id.partition < 0` (the [`magnetar_proto::MessageId::EARLIEST`] /
+    ///   [`magnetar_proto::MessageId::LATEST`] sentinels, or an id from a non-partitioned topic):
+    ///   every partition without a partition-specific id subscribes at `id`.
+    ///
+    /// On a non-partitioned topic the id (the last one given) is forwarded as-is to the single
+    /// subscribe. [`Self::subscribe`] fails with [`PulsarError::Config`], before any partition
+    /// subscribes, if an id names a partition the topic does not have. A partition opened later
+    /// with [`PartitionedConsumer::add_topic`] after the topic grew takes the sentinel, if any.
+    ///
+    /// As for the single-topic consumer, the broker honours a start id only for a non-durable
+    /// subscription ([`Self::durable`]`(false)`), when it creates that subscription's cursor: a
+    /// durable subscription starts from its persisted cursor, or from the initial position when it
+    /// is new. A partition re-subscribing after a reconnect sends its id again unless the
+    /// subscription is durable and was already attached.
+    #[must_use]
+    pub fn start_message_id(mut self, id: magnetar_proto::MessageId) -> Self {
+        self.start_message_ids.push(id);
+        self
+    }
+
     /// Enable a background timer that signals every `interval`, intended to drive
     /// re-checks of the topic's partition count. Mirrors Java
     /// `ConsumerBuilder#autoUpdatePartitionsInterval`.
@@ -402,7 +433,8 @@ where
     /// `0` partitions the builder falls back to a single consumer on the original topic.
     ///
     /// # Errors
-    /// - [`PulsarError::Config`] if no subscription name was set.
+    /// - [`PulsarError::Config`] if no subscription name was set, or if a
+    ///   [`Self::start_message_id`] names a partition the topic does not have.
     /// - A failed metadata lookup or per-partition subscribe, kept typed (issue #945, ADR-0162): a
     ///   broker refusal carries the broker's code, read with [`PulsarError::server_error_code`] on
     ///   either engine. See [`crate::PulsarClient::partitions_for_topic`] for the per-engine
@@ -499,6 +531,12 @@ where
         }
         if let Some(sec) = self.start_message_rollback_duration_sec {
             builder = builder.start_message_rollback_duration(sec);
+        }
+        // Issue #945 (ADR-0163): keyed to the base topic, the multi-topics rule routes a
+        // partition's id to `<topic>-partition-<n>` only, a sentinel to every partition, and any
+        // id to the topic itself when it is not partitioned.
+        for id in self.start_message_ids {
+            builder = builder.topic_start_message_id(self.topic.clone(), id);
         }
         if let Some(interval) = self.auto_update_partitions_interval {
             builder = builder

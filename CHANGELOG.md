@@ -13,6 +13,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `PartitionedProducer::send` / `close` / `flush`, `PulsarClient::partitions_for_topic`, `PartitionedProducerBuilder::create`, `PartitionedConsumerBuilder::subscribe`, `ProducerBuilder::create` and `ConsumerBuilder::subscribe` no longer turn an engine error into a stringified `PulsarError::Other`.
   On the tokio engine they return `PulsarError::Client` (a broker refusal is `ClientError::Broker`, a rejected publish `ClientError::SendRejected`); on the moonpool engine a broker refusal is `PulsarError::Broker`.
 
+### Added
+
+- **`start_message_id` on the partitioned and multi-topics consumers** ([#945](https://github.com/CleverCloud/magnetar/issues/945), [ADR-0163](specs/adr/0163-route-start-message-id-to-its-partition-on-wrapper-consumers.md)).
+  `PartitionedConsumerBuilder::start_message_id(id)` sends an id only to the partition it names (`id.partition`), so calling it once per partition resumes each partition from its own saved id; a sentinel (`MessageId::EARLIEST` / `LATEST`) goes to every partition without its own id, and on a non-partitioned topic the id is forwarded as-is.
+  `MultiTopicsConsumerBuilder` gains `start_message_id(id)` for every topic and `topic_start_message_id(topic, id)` for one topic or its partitions.
+  An id that no subscribed partition or topic would carry fails `subscribe()` with `PulsarError::Config` instead of being dropped.
+  Each partition re-sends its own id when it re-subscribes after a reconnect, as a single-topic consumer does; the broker honours a start id only for a non-durable subscription.
+
 ### Changed
 
 - **BREAKING for `moonpool`:** `magnetar-runtime-moonpool`, and `magnetar-driver` under its `moonpool` feature, now bound their public provider parameters (`magnetar_runtime_moonpool::Client<P>`, `MoonpoolEngine<P>`, `PulsarClient::from_moonpool_with_providers`) by `moonpool-core` 0.9's `Providers` trait instead of 0.8's ([ADR-0160](specs/adr/0160-upgrade-moonpool-to-0-9.md)).
