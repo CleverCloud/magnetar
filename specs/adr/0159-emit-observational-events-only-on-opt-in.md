@@ -71,7 +71,8 @@ Observational events are emitted only when the caller opts in.
   `subscribe_shadow_aware` still primes the consumer's shadow metadata.
 - A message the application holds still pins the read block it was sliced from.
   Copying small payloads out of the read buffer, or giving the next read a fresh block once a slice escapes, stays a possible follow-up; the right trade-off needs a measurement, since one 64 KiB block per read would cost more memory for a sparse consumer, not less.
-- `ConnectionEvent::TxnResponse` is pushed with a bare `push_back` and is not drained either (ADR-0138 records it); it is out of this decision's scope and stays a follow-up.
+- Some events outside the observational set are also pushed with a bare `push_back` and never drained: `TxnResponse` (ADR-0138 records it), `GetSchemaResponse` (uncapped, carrying the fetched schema bytes), lifecycle events emitted with no waiter parked such as `ProducerReady` on an ADR-0157 in-place re-attach, and the rarer `TopicListSnapshot` and `ReachedEndOfTopic`.
+  None of them carries a message payload or pins a read block, so they are out of this decision's scope and stay a follow-up (`docs/follow-ups.md` §38).
 
 ## References
 

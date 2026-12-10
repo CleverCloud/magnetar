@@ -1124,7 +1124,9 @@ fn terminalize_retry_request(
 
 /// Capacity of each per-connection read block. Reads append into the block's spare capacity
 /// and every read is split off it (see the inbound arm of the driver loop), so one block serves
-/// many reads; a new block of this size is reserved once the current one is used up.
+/// many reads. Once the current block is used up the next read reserves more room: the same
+/// allocation is reclaimed in place if no slice of it is still alive, otherwise a new block of
+/// this size is allocated.
 const READ_BUFFER_CAPACITY: usize = 64 * 1024;
 
 /// Maximum bytes a driver loop iteration writes before giving the inbound
@@ -2080,10 +2082,12 @@ where
                 // `split()` does NOT leave `read_buf` with a fresh allocation: it is an O(1)
                 // split of the SAME block, `chunk` taking the `n` bytes just read and
                 // `read_buf` keeping the block's unused tail as its spare capacity, so the
-                // next read lands in that tail. Only when the tail is used up does the next
-                // `read_buf()` reserve a new block (sized from the original
-                // `READ_BUFFER_CAPACITY` hint), and a block is freed only once every slice
-                // cut from it is gone. Decoded frames, and so a delivered message's payload
+                // next read lands in that tail. Once the tail is used up, the next
+                // `read_buf()` reserves more room, which may allocate a new block (sized from
+                // the original `READ_BUFFER_CAPACITY` hint): `BytesMut::reserve` reclaims the
+                // same allocation in place when every earlier slice of the block is already
+                // gone, and allocates only while some slice still holds it. A block is freed
+                // only once every slice cut from it is gone. Decoded frames, and so a delivered message's payload
                 // `Bytes`, are zero-copy slices of `chunk` (or, on the mid-frame fall-back,
                 // of the proto's reallocated `inbound`), so a message that is kept alive
                 // keeps its whole block alive (issue #942). ADR-0159 stopped the connection
