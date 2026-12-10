@@ -774,3 +774,37 @@ re-entrant-mutex regression still hangs the sim thread regardless of budget.
 RETAINED as a regression anchor — do NOT remove on a green replay: the
 per-PR seed-replay re-validates this fix.
 """
+
+[[seed]]
+value        = "0x680d1c1392059959"
+discovered   = "2026-12-07"
+workflow_run = "https://github.com/CleverCloud/magnetar/actions/runs/47830289079"
+commit_sha   = "bc67d3c717a858b16b59fa23966659655f39db78"
+test_name    = "sim_chaos_produce_consume_with_invariants"
+status       = "open"
+issue        = "https://github.com/CleverCloud/magnetar/issues/941"
+note         = """
+Reproduces locally against bc67d3c (Moonpool 0.8): derived sub-seed
+10427878259900068521, swarm config seed=0x90b74407325cb2a9 slot=full,
+ops=[client_ack,client_close]. The run fails on its own at-least-once
+postcondition: sent {0..7}, received {0..5, 7}, payload 6 missing. No
+continuous invariant (monotonic msg-id, ack-after-receive, no-dup-on-acked,
+handle resolution) is breached.
+
+Sends 0 to 5 are acknowledged by 7.3 ms of virtual time. The connection then
+carries nothing until 2.007 s: send 6 never reaches the broker (the broker logs
+no SEND for sequence_id 6, on either session) and resolves with
+`Broker { code: -1, "send timeout" }` when CHAOS_PRODUCE_SEND_TIMEOUT (2 s)
+fires. The client reconnects 10 ms later and send 7 is persisted as entry 6.
+The timed-out send is given up, as the Java client does, so it is correctly
+not replayed after the reconnect.
+
+The client is right; the oracle is wrong. ProducerConsumerWorkload::run pushes
+every index into `sent` whatever the send outcome, so a send the client
+reported as failed is still required at the consumer. The same unconditional
+push is on main.
+
+Does not reproduce on main (Moonpool 0.9): 0.9 changed the random stream, so
+this value no longer replays the 0.8 schedule. That hides the oracle defect;
+it does not fix it.
+"""
