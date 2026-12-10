@@ -45,6 +45,19 @@ pub enum PulsarError {
     /// `established_reattach_limit` was exhausted. The handle will not recover; recreate it.
     #[error("handle terminated by broker: {0}")]
     Terminated(magnetar_proto::TerminalFailure),
+    /// The broker refused a request with a wire-protocol `ServerError` code, reported by an
+    /// engine whose own error type is not the tokio engine's [`ClientError`] (the moonpool
+    /// engine). The tokio engine keeps reporting the same refusal as [`Self::Client`] wrapping
+    /// [`ClientError::Broker`] or [`ClientError::SendRejected`]; [`Self::server_error_code`]
+    /// reads the code from every shape (issue #945, ADR-0162).
+    #[error("broker error: code={code} message={message}")]
+    Broker {
+        /// Pulsar wire-protocol `ServerError` code (raw `i32`; [`Self::server_error`]
+        /// translates it).
+        code: i32,
+        /// Broker-supplied error string.
+        message: String,
+    },
 }
 
 impl PulsarError {
@@ -55,6 +68,93 @@ impl PulsarError {
         match err {
             ClientError::Terminated(failure) => Self::Terminated(failure),
             other => Self::Client(other),
+        }
+    }
+
+    /// Lift a moonpool engine error into the façade error (issue #945, ADR-0162): a broker
+    /// refusal becomes [`Self::Broker`] with the broker's code and message, a broker-terminal
+    /// failure [`Self::Terminated`], and any other failure is stringified into
+    /// [`Self::Other`].
+    #[cfg(feature = "moonpool")]
+    #[must_use]
+    pub fn from_moonpool(err: magnetar_runtime_moonpool::ClientError) -> Self {
+        match err {
+            magnetar_runtime_moonpool::ClientError::Broker { code, message } => {
+                Self::Broker { code, message }
+            }
+            magnetar_runtime_moonpool::ClientError::Terminated(failure) => {
+                Self::Terminated(failure)
+            }
+            other => Self::Other(other.to_string()),
+        }
+    }
+
+    /// Lift any runtime engine's error into the façade error, keeping it typed when it is a
+    /// built-in engine's (issue #945, ADR-0162): the tokio engine's [`ClientError`] goes
+    /// through [`Self::from_client`], the moonpool engine's through `from_moonpool`, and an
+    /// error of any other type is stringified into [`Self::Other`].
+    ///
+    /// The engine-generic façade surfaces (`PartitionedProducer`, the builders,
+    /// [`PulsarClient::partitions_for_topic`]) know an engine's error only as an associated
+    /// type, so they lift it through this function instead of stringifying it.
+    #[must_use]
+    pub fn from_engine_error<E>(err: E) -> Self
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        let err: Box<dyn std::error::Error + Send + Sync> = Box::new(err);
+        let err = match err.downcast::<ClientError>() {
+            Ok(err) => return Self::from_client(*err),
+            Err(err) => err,
+        };
+        #[cfg(feature = "moonpool")]
+        let err = match err.downcast::<magnetar_runtime_moonpool::ClientError>() {
+            Ok(err) => return Self::from_moonpool(*err),
+            Err(err) => err,
+        };
+        Self::Other(err.to_string())
+    }
+
+    /// The broker's raw wire-protocol `ServerError` code behind this error, whichever engine
+    /// reported it (issue #945, ADR-0162): [`Self::Broker`], [`Self::Client`] wrapping
+    /// [`ClientError::Broker`] or [`ClientError::SendRejected`], and a [`Self::Terminated`]
+    /// failure the broker answered. `None` for a failure the broker did not report: a timeout,
+    /// a lost connection, a configuration or schema error.
+    ///
+    /// Pass it to [`magnetar_proto::is_retryable_broker_error`] to tell a transient refusal
+    /// (`ServiceNotReady`, `TooManyRequests`, a producer quota) from a permanent one
+    /// (`TopicNotFound`, `AuthorizationError`) under the client's own retry policy (ADR-0080).
+    #[must_use]
+    pub fn server_error_code(&self) -> Option<i32> {
+        match self {
+            Self::Broker { code, .. }
+            | Self::Client(
+                ClientError::Broker { code, .. } | ClientError::SendRejected { code, .. },
+            ) => Some(*code),
+            // A negative code marks a synthetic open timeout, not a broker answer.
+            Self::Terminated(failure) => (failure.code >= 0).then_some(failure.code),
+            _ => None,
+        }
+    }
+
+    /// [`Self::server_error_code`] as a [`pb::ServerError`]; also `None` for a code this
+    /// client's protocol version does not know.
+    #[must_use]
+    pub fn server_error(&self) -> Option<pb::ServerError> {
+        self.server_error_code()
+            .and_then(|code| pb::ServerError::try_from(code).ok())
+    }
+
+    /// Lift an engine error reached through `context` (`"send"`, `"close"`, …) as
+    /// [`Self::from_engine_error`] does, keeping `context` as the prefix of an error that stays
+    /// stringified: the message every such path produced before ADR-0162.
+    pub(crate) fn from_engine_error_in<E>(err: E, context: &str) -> Self
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        match Self::from_engine_error(err) {
+            Self::Other(message) => Self::Other(format!("{context}: {message}")),
+            typed => typed,
         }
     }
 }
@@ -1118,7 +1218,12 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`PulsarError::Other`] if the broker refuses the metadata lookup.
+    /// The lookup failure stays typed (issue #945, ADR-0162): a broker refusal carries the
+    /// broker's code, read engine-agnostically with [`PulsarError::server_error_code`] — it is
+    /// [`PulsarError::Client`] on the tokio engine and [`PulsarError::Broker`] on the moonpool
+    /// engine — and a tokio lookup that runs out of `operation_timeout` with no broker answer
+    /// is [`PulsarError::Client`] wrapping `ClientError::Timeout`. Any other failure of the
+    /// moonpool engine, or any failure of a custom engine, is [`PulsarError::Other`].
     pub async fn partitions_for_topic(&self, topic: &str) -> Result<u32> {
         let mut deadline = crate::BrokerMetadataApi::new_metadata_operation_deadline(&self.inner);
         self.partitions_for_topic_with_deadline(topic, &mut deadline)
@@ -1136,7 +1241,7 @@ where
             deadline,
         )
         .await
-        .map_err(|err| PulsarError::Other(format!("partitions_for_topic: {err}")))
+        .map_err(|err| PulsarError::from_engine_error_in(err, "partitions_for_topic"))
     }
 
     /// Return the topics that match `pattern` in `namespace` right now (PIP-145). Useful for

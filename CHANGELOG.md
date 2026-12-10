@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Upgrading from 2.3
+
+- The façade's `PulsarError` gains a `Broker { code, message }` variant.
+  An exhaustive `match` on it needs a new arm.
+- `PartitionedProducer::send` / `close` / `flush`, `PulsarClient::partitions_for_topic`, `PartitionedProducerBuilder::create`, `PartitionedConsumerBuilder::subscribe`, `ProducerBuilder::create` and `ConsumerBuilder::subscribe` no longer turn an engine error into a stringified `PulsarError::Other`.
+  On the tokio engine they return `PulsarError::Client` (a broker refusal is `ClientError::Broker`, a rejected publish `ClientError::SendRejected`); on the moonpool engine a broker refusal is `PulsarError::Broker`.
+
 ### Changed
 
 - **BREAKING for `moonpool`:** `magnetar-runtime-moonpool`, and `magnetar-driver` under its `moonpool` feature, now bound their public provider parameters (`magnetar_runtime_moonpool::Client<P>`, `MoonpoolEngine<P>`, `PulsarClient::from_moonpool_with_providers`) by `moonpool-core` 0.9's `Providers` trait instead of 0.8's ([ADR-0160](specs/adr/0160-upgrade-moonpool-to-0-9.md)).
@@ -14,6 +21,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Dependencies and MSRV:** moved `moonpool-core` and `moonpool-sim` 0.8.0→0.9.0 and raised the workspace compiler floor from Rust 1.95 to 1.98, because `moonpool-sim` 0.9.0 calls `Option::map_or_default`, which Rust 1.95 rejects ([ADR-0161](specs/adr/0161-raise-msrv-to-rust-1-98.md)).
   The exact-version MSRV CI job, Clippy policy, and public documentation now state Rust 1.98, and the Clippy rewrites the new floor enables (`map_or_default`, `usize::bit_width`) are applied.
   `Cargo.lock` gains `moonpool-buggify`, `moonpool-tla` and `linkme` through `moonpool-sim`, and loses the transitive `parking_lot` 0.12.
+- **The partitioned producer, the partition lookup and the per-partition opens keep the broker's error code** ([#945](https://github.com/CleverCloud/magnetar/issues/945), [ADR-0162](specs/adr/0162-keep-broker-error-codes-typed-on-engine-generic-facade-paths.md)).
+  A caller using `client.partitioned_producer(topic)` or `client.partitioned_consumer(topic)` directly can now tell a transient refusal (`ServiceNotReady`, `TooManyRequests`) from a permanent one (`TopicNotFound`, `AuthorizationError`, `TopicTerminatedError`) without parsing a message.
+  `PulsarError::server_error_code()` and `server_error()` read the code from every shape on either engine; pass it to `magnetar::proto::is_retryable_broker_error` for the client's own per-operation classification.
+  `PulsarError::from_engine_error` (and, with the `moonpool` feature, `from_moonpool`) lifts a runtime error the same way.
 
 ## [2.3.0] - 2026-12-10
 

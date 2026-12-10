@@ -889,7 +889,8 @@ impl<C: ConsumerApi + Clone> MultiTopicsConsumer<C> {
     ///
     /// # Errors
     ///
-    /// Surfaces [`PulsarError::Client`] when the broker metadata lookup fails.
+    /// Surfaces the typed metadata-lookup failure of [`PulsarClient::partitions_for_topic`]
+    /// (issue #945, ADR-0162).
     pub async fn refresh_partitions<E>(
         &self,
         client: &PulsarClient<E>,

@@ -400,6 +400,13 @@ where
 {
     /// Query partition count, then open one per-partition consumer. If the broker reports
     /// `0` partitions the builder falls back to a single consumer on the original topic.
+    ///
+    /// # Errors
+    /// - [`PulsarError::Config`] if no subscription name was set.
+    /// - A failed metadata lookup or per-partition subscribe, kept typed (issue #945, ADR-0162): a
+    ///   broker refusal carries the broker's code, read with [`PulsarError::server_error_code`] on
+    ///   either engine. See [`crate::PulsarClient::partitions_for_topic`] for the per-engine
+    ///   shapes.
     pub async fn subscribe(
         self,
     ) -> Result<PartitionedConsumer<<E::ClientState as SubscribeApi>::Consumer>, PulsarError> {
