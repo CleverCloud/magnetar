@@ -3995,13 +3995,11 @@ impl M1FakeCluster {
             return self
                 .assignment_contexts
                 .get(&(group.clone(), layout_epoch))
-                .map(|context| context.legal_segments.clone())
-                .unwrap_or_default();
+                .map_or_default(|context| context.legal_segments.clone());
         }
         self.layout_history
             .get(&layout_epoch)
-            .map(|snapshot| self.legal_assignment_segment_ids(snapshot, group))
-            .unwrap_or_default()
+            .map_or_default(|snapshot| self.legal_assignment_segment_ids(snapshot, group))
     }
 
     fn connected_state(&self, connection: ConnectionId) -> Result<&ConnectionState, M1FakeError> {
@@ -4423,8 +4421,7 @@ impl M1FakeCluster {
             .child_consumers
             .get(&member)
             .and_then(|consumer| self.child_subscriptions.get(&consumer.key))
-            .map(|subscription| subscription.individually_acked.clone())
-            .unwrap_or_default();
+            .map_or_default(|subscription| subscription.individually_acked.clone());
         while let Some(consumer) = self.child_consumers.get_mut(&member) {
             if consumer.permits == 0 || consumer.closing {
                 break;
@@ -4906,8 +4903,7 @@ fn validate_acyclic(segments: &BTreeMap<u64, M1Segment>) -> Result<(), M1FakeErr
         let depth = depths.get(&segment_id).copied().unwrap_or(0);
         let child_ids = segments
             .get(&segment_id)
-            .map(|segment| segment.child_ids.clone())
-            .unwrap_or_default();
+            .map_or_default(|segment| segment.child_ids.clone());
         for child_id in child_ids {
             let child_depth = depth.saturating_add(1);
             if child_depth > MAX_DAG_ANCESTRY_DEPTH {

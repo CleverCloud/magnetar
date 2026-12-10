@@ -149,7 +149,7 @@ The existing test guard, retry limits and E2E assertions are unchanged.
 ## Deterministic chaos pack
 
 Lives in [`crates/magnetar-runtime-moonpool/tests/`](../crates/magnetar-runtime-moonpool/tests/).
-The `SimProviders` suites run on Moonpool 0.8's native seeded executor without an ambient Tokio runtime.
+The `SimProviders` suites run on Moonpool 0.9's native seeded executor without an ambient Tokio runtime.
 The scalable-topic target runs the complete aggregate over simulated controller and segment sockets for four schedules derived from `MOONPOOL_SEED`, including two-source delivery, status, position, acknowledgement, and close.
 They route tasks, time, network I/O, and concurrent selection through the provider boundary, and `sim_chaos.rs` asserts invariants over named flat `tracing` events queried through `TraceQuery`.
 The pack targets the supervised reconnect path, PIP-121 + PIP-188 reconnection flows, virtual-clock timers, and OAuth2 token refresh edges.

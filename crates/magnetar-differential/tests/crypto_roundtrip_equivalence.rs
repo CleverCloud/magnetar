@@ -151,7 +151,7 @@ async fn run_tokio(pulsar_url: &str) -> EventStream {
 
 /// Run the encrypted round-trip against the moonpool engine.
 ///
-/// Moonpool 0.8's `TokioProviders` uses a `Send`-bound `TaskProvider` backed by
+/// Moonpool 0.9's `TokioProviders` uses a `Send`-bound `TaskProvider` backed by
 /// `tokio::spawn`, so the driver runs on the ambient Tokio runtime and a parked
 /// `consumer.receive()` is woken through the sans-io waker slab.
 async fn run_moonpool(host_port: &str) -> EventStream {

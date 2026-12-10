@@ -308,7 +308,7 @@ fn consumer_rows(stats: &TopicStats, subscription: &str) -> Vec<ConsumerRow> {
     subscription_object(stats, subscription)
         .and_then(|sub| sub.get("consumers"))
         .and_then(serde_json::Value::as_array)
-        .map(|consumers| {
+        .map_or_default(|consumers| {
             consumers
                 .iter()
                 .map(|consumer| ConsumerRow {
@@ -326,7 +326,6 @@ fn consumer_rows(stats: &TopicStats, subscription: &str) -> Vec<ConsumerRow> {
                 })
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 /// A scalar subscription-level field, or `None` when this broker version does

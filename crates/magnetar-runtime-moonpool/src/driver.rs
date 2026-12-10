@@ -3243,12 +3243,12 @@ mod tests {
             use moonpool_sim::{NetworkConfiguration, SimWorld};
 
             let mut sim = SimWorld::new_with_network_config(NetworkConfiguration::fast_local());
-            let provider = sim.network_provider();
+            let provider = sim.network_provider(std::net::Ipv4Addr::LOCALHOST.into());
             let addr = "driver-write-budget";
 
-            let listener = provider.bind(addr).await.expect("bind");
-            let client_stream = provider.connect(addr).await.expect("connect");
-            let (mut server, _peer) = listener.accept().await.expect("accept");
+            let listener = sim.drive(provider.bind(addr)).await.expect("bind");
+            let client_stream = sim.drive(provider.connect(addr)).await.expect("connect");
+            let (mut server, _peer) = sim.drive(listener.accept()).await.expect("accept");
 
             let transport: crate::transport::Transport<SimProviders> =
                 crate::transport::Transport::Plain {

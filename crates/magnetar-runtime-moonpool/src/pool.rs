@@ -30,7 +30,7 @@
 //!
 //! # Provider-native single-flight dialing
 //!
-//! Moonpool 0.8 requires provider futures to be `Send`.
+//! Moonpool 0.9 requires provider futures to be `Send`.
 //! [`get_or_open`] still assigns the dial, handshake, and supervised-driver creation to one
 //! [`moonpool_core::TaskProvider::spawn_task`] task so concurrent callers share one pending result.
 //! `TokioProviders` schedules that task through Tokio; `moonpool_sim::SimProviders` schedules it
@@ -710,7 +710,7 @@ fn spawn_dial<P>(
 /// Internal: dial + handshake + spawn the supervised driver.
 ///
 /// Returns the `(shared, driver)` pair the pool entry will own.
-/// Moonpool 0.8 provider futures are `Send`, so this function can run through either
+/// Moonpool 0.9 provider futures are `Send`, so this function can run through either
 /// `TokioTaskProvider` or `SimTaskProvider`.
 ///
 /// `physical` is the `host:port` we dial; `proxy_to_broker_url` is what we

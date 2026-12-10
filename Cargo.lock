@@ -1372,6 +1372,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "linkme"
+version = "0.3.38"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10a4e12fd3f6b22d5bc28beccac0f53bb35db4a897c6ddb709c4a0161f72eb6e"
+dependencies = [
+ "linkme-impl",
+]
+
+[[package]]
+name = "linkme-impl"
+version = "0.3.38"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22cd04c256b1cd686a45898c8fd150c79b801d96a3eb7bae1075f9eb3b4b85c1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1382,15 +1402,6 @@ name = "litemap"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
-
-[[package]]
-name = "lock_api"
-version = "0.4.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
-dependencies = [
- "scopeguard",
-]
 
 [[package]]
 name = "lock_api"
@@ -1445,7 +1456,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "magnetar-proto",
- "parking_lot 0.13.0",
+ "parking_lot",
  "reqwest",
  "ring",
  "rustls",
@@ -1465,7 +1476,7 @@ version = "2.3.0"
 dependencies = [
  "bytes",
  "magnetar-proto",
- "parking_lot 0.13.0",
+ "parking_lot",
  "reqwest",
  "rustls",
  "rustls-openssl",
@@ -1484,7 +1495,7 @@ dependencies = [
  "bytes",
  "libgssapi",
  "magnetar-proto",
- "parking_lot 0.13.0",
+ "parking_lot",
  "thiserror",
 ]
 
@@ -1507,7 +1518,7 @@ dependencies = [
  "magnetar-runtime-tokio",
  "moonpool-core",
  "moonpool-sim",
- "parking_lot 0.13.0",
+ "parking_lot",
  "prost",
  "snap",
  "socket2",
@@ -1538,7 +1549,7 @@ dependencies = [
  "moonpool-core",
  "opentelemetry",
  "opentelemetry_sdk",
- "parking_lot 0.13.0",
+ "parking_lot",
  "reqwest",
  "schemars",
  "serde",
@@ -1568,7 +1579,7 @@ dependencies = [
  "aws-lc-rs",
  "bytes",
  "magnetar-proto",
- "parking_lot 0.13.0",
+ "parking_lot",
  "thiserror",
 ]
 
@@ -1582,7 +1593,7 @@ dependencies = [
  "flate2",
  "hdrhistogram",
  "lz4_flex",
- "parking_lot 0.13.0",
+ "parking_lot",
  "proptest",
  "prost",
  "prost-types",
@@ -1615,7 +1626,7 @@ dependencies = [
  "magnetar-proto",
  "moonpool-core",
  "moonpool-sim",
- "parking_lot 0.13.0",
+ "parking_lot",
  "prost",
  "rcgen",
  "rustls",
@@ -1639,7 +1650,7 @@ dependencies = [
  "magnetar-auth-athenz",
  "magnetar-auth-sasl",
  "magnetar-proto",
- "parking_lot 0.13.0",
+ "parking_lot",
  "prost",
  "rcgen",
  "rustls",
@@ -1736,20 +1747,25 @@ dependencies = [
 
 [[package]]
 name = "moonpool-assertions"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0ea826729eebb7e2638ddb2c2b2972f416d3f759a4e16b8fef2efe8d4f55f98"
+checksum = "955bd02ea4a2c34e9f0e5bff06010d92d87b28c455bd58bab1008f775497cfd2"
+
+[[package]]
+name = "moonpool-buggify"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "07c2ff5e8c6401d8d0b74d838023507386969b27ad5b6a2cb6b7b36c5f01968e"
 
 [[package]]
 name = "moonpool-core"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74f8ae55d00f1a2cf54b4442b31507f100dc29997a86c834912645d42262660e"
+checksum = "b08048e58f246885599dd17c56d13c1064617d9afd4f9bb59f81ed2f7f6680b8"
 dependencies = [
  "futures",
+ "libc",
  "rand 0.10.4",
- "serde",
- "serde_json",
  "thiserror",
  "tokio",
  "tokio-util",
@@ -1758,9 +1774,9 @@ dependencies = [
 
 [[package]]
 name = "moonpool-explorer"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80a771616f8cb7f611f5444ca6198734a3c0f9ab75b8f658de80b5b29cb0d67e"
+checksum = "544ed583ebc55f43d226353dff22a6ec194b3941d95410b6a5507e0969213659"
 dependencies = [
  "libc",
  "moonpool-assertions",
@@ -1768,18 +1784,22 @@ dependencies = [
 
 [[package]]
 name = "moonpool-sim"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4d0754f5fd083baec1631cf90fbc8e51b444a4f086b0f0eae4d4d428efd29e5"
+checksum = "bad3d1fd1249b8ddbcbecc7ff24142963f04b9b27b0219265e336729c29894bc"
 dependencies = [
  "async-task",
  "async-trait",
  "crc32c",
  "futures",
+ "libm",
+ "linkme",
  "moonpool-assertions",
+ "moonpool-buggify",
  "moonpool-core",
  "moonpool-explorer",
- "parking_lot 0.12.5",
+ "moonpool-tla",
+ "parking_lot",
  "rand 0.10.4",
  "rand_chacha 0.10.0",
  "serde",
@@ -1789,6 +1809,12 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
 ]
+
+[[package]]
+name = "moonpool-tla"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2708dcd354ecb83b81eb2166d0a2c4184dba088b3129958c903527bee3366e0"
 
 [[package]]
 name = "multimap"
@@ -1979,35 +2005,12 @@ dependencies = [
 
 [[package]]
 name = "parking_lot"
-version = "0.12.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
-dependencies = [
- "lock_api 0.4.14",
- "parking_lot_core 0.9.12",
-]
-
-[[package]]
-name = "parking_lot"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a9cf937ca4e1d0b7578784559063422fc39ae7c5a00f02471f2614d5486fd226"
 dependencies = [
- "lock_api 0.5.0",
- "parking_lot_core 0.10.0",
-]
-
-[[package]]
-name = "parking_lot_core"
-version = "0.9.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
-dependencies = [
- "cfg-if",
- "libc",
- "redox_syscall 0.5.18",
- "smallvec",
- "windows-link",
+ "lock_api",
+ "parking_lot_core",
 ]
 
 [[package]]
@@ -2017,7 +2020,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
 dependencies = [
  "libc",
- "redox_syscall 0.9.5",
+ "redox_syscall",
  "smallvec",
  "windows-link",
 ]
@@ -2389,15 +2392,6 @@ dependencies = [
  "time",
  "x509-parser",
  "yasna",
-]
-
-[[package]]
-name = "redox_syscall"
-version = "0.5.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
-dependencies = [
- "bitflags",
 ]
 
 [[package]]
@@ -3099,7 +3093,6 @@ dependencies = [
  "pin-project-lite",
  "socket2",
  "tokio-macros",
- "tracing",
  "windows-sys 0.61.2",
 ]
 

@@ -313,7 +313,8 @@ fn run_sim(
         })
         .set_debug_seeds(vec![1_234_567_890_u64])
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
 
     assert!(
         *sessions.lock() >= 1,

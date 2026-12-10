@@ -570,7 +570,8 @@ fn moonpool_malformed_mid_session_frame_terminates_driver_not_deadlock() {
         .workload(client)
         .set_debug_seeds(seeds)
         .set_iterations(iterations)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     // `run()` returning at all is the termination proof: a re-entrant-lock
     // deadlock would have wedged the sim thread. No seed may hang or surface
     // the wrong terminal error — a genuine lost reject / clean exit / wrong

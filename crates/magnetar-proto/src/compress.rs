@@ -231,7 +231,7 @@ fn zstd_window_log(uncompressed_size: usize) -> u32 {
         .checked_next_power_of_two()
         .unwrap_or(1_usize << (usize::BITS - 2));
     let maximum = if usize::BITS > 32 { 31 } else { 30 };
-    (usize::BITS - window.leading_zeros() - 1).clamp(10, maximum)
+    (window.bit_width() - 1).clamp(10, maximum)
 }
 
 fn read_bounded(

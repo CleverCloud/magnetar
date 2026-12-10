@@ -1101,12 +1101,12 @@ mod tests {
 
         rt.block_on(async move {
             let mut sim = SimWorld::new_with_network_config(NetworkConfiguration::fast_local());
-            let provider = sim.network_provider();
+            let provider = sim.network_provider(std::net::Ipv4Addr::LOCALHOST.into());
             let addr = "vectored-segments";
 
-            let listener = provider.bind(addr).await.expect("bind");
-            let client_stream = provider.connect(addr).await.expect("connect");
-            let (mut server, _peer) = listener.accept().await.expect("accept");
+            let listener = sim.drive(provider.bind(addr)).await.expect("bind");
+            let client_stream = sim.drive(provider.connect(addr)).await.expect("connect");
+            let (mut server, _peer) = sim.drive(listener.accept()).await.expect("accept");
 
             let mut transport: Transport<SimProviders> = Transport::Plain {
                 stream: client_stream,
@@ -1159,12 +1159,12 @@ mod tests {
 
         rt.block_on(async move {
             let mut sim = SimWorld::new_with_network_config(NetworkConfiguration::fast_local());
-            let provider = sim.network_provider();
+            let provider = sim.network_provider(std::net::Ipv4Addr::LOCALHOST.into());
             let addr = "vectored-partial";
 
-            let listener = provider.bind(addr).await.expect("bind");
-            let client_stream = provider.connect(addr).await.expect("connect");
-            let (mut server, _peer) = listener.accept().await.expect("accept");
+            let listener = sim.drive(provider.bind(addr)).await.expect("bind");
+            let client_stream = sim.drive(provider.connect(addr)).await.expect("connect");
+            let (mut server, _peer) = sim.drive(listener.accept()).await.expect("accept");
 
             // Three segments totalling 96 KiB > the 64 KiB send buffer, so
             // the first writev cannot accept everything and the loop must

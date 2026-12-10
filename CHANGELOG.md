@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **BREAKING for `moonpool`:** `magnetar-runtime-moonpool`, and `magnetar-driver` under its `moonpool` feature, now bound their public provider parameters (`magnetar_runtime_moonpool::Client<P>`, `MoonpoolEngine<P>`, `PulsarClient::from_moonpool_with_providers`) by `moonpool-core` 0.9's `Providers` trait instead of 0.8's ([ADR-0160](specs/adr/0160-upgrade-moonpool-to-0-9.md)).
+  Code that passes `moonpool-core` 0.8 providers such as `TokioProviders` must move to 0.9, and a downstream `moonpool_core::Providers` implementation must add 0.9's `System` slot.
+  Seeds recorded against Moonpool 0.8 do not replay the same schedule under 0.9.
+- **Dependencies and MSRV:** moved `moonpool-core` and `moonpool-sim` 0.8.0→0.9.0 and raised the workspace compiler floor from Rust 1.95 to 1.98, because `moonpool-sim` 0.9.0 calls `Option::map_or_default`, which Rust 1.95 rejects ([ADR-0161](specs/adr/0161-raise-msrv-to-rust-1-98.md)).
+  The exact-version MSRV CI job, Clippy policy, and public documentation now state Rust 1.98, and the Clippy rewrites the new floor enables (`map_or_default`, `usize::bit_width`) are applied.
+  `Cargo.lock` gains `moonpool-buggify`, `moonpool-tla` and `linkme` through `moonpool-sim`, and loses the transitive `parking_lot` 0.12.
+
 ## [2.3.0] - 2026-12-10
 
 ### Upgrading from 2.2

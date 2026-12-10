@@ -571,8 +571,7 @@ pub(crate) fn render_failure_domains(domains: &serde_json::Value, colored: bool)
         let brokers: Vec<String> = details
             .get("brokers")
             .and_then(serde_json::Value::as_array)
-            .map(|brokers| brokers.iter().map(plain_value).collect())
-            .unwrap_or_default();
+            .map_or_default(|brokers| brokers.iter().map(plain_value).collect());
         if brokers.is_empty() {
             rows.push([domain.clone(), "—".to_owned()]);
         }

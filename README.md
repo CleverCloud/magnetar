@@ -2,7 +2,7 @@
 
 > A blazing-fast, async, sans-io Apache Pulsar client for Rust.
 
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) [![MSRV](https://img.shields.io/badge/MSRV-1.95-orange.svg)](specs/adr/0124-raise-msrv-to-rust-1-95.md) [![Status](https://img.shields.io/badge/status-stable-brightgreen.svg)](#status) [![Pulsar](https://img.shields.io/badge/Pulsar-4.0%2B-2bc56b.svg)](#supported-broker-versions)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) [![MSRV](https://img.shields.io/badge/MSRV-1.98-orange.svg)](specs/adr/0161-raise-msrv-to-rust-1-98.md) [![Status](https://img.shields.io/badge/status-stable-brightgreen.svg)](#status) [![Pulsar](https://img.shields.io/badge/Pulsar-4.0%2B-2bc56b.svg)](#supported-broker-versions)
 
 > **Status: stable (2.3.0).** Full Apache Pulsar Java-client parity with a sans-io protocol core and two interchangeable engines — a production tokio engine (usable end-to-end, with supervised reconnect + transparent producer/consumer rebuild) and a deterministic-simulation moonpool engine (client/producer/consumer).
 > The public API follows Semantic Versioning.
@@ -856,9 +856,9 @@ The [parity matrix above](#java-client-parity-matrix) is the per-feature, per-en
 
 ### `magnetar-runtime-moonpool` — deterministic simulation
 
-- Drives the same sans-io state machine as the tokio engine over `moonpool_core::Providers` (a bundle of `NetworkProvider`, `TimeProvider`, `TaskProvider`, `RandomProvider`, `StorageProvider`).
-  Plug `TokioProviders` for production-style runs against a real broker, or `moonpool_sim::SimProviders` for Moonpool 0.8's native seeded executor, virtual clock, simulated network/storage, and reproducible chaos without an ambient Tokio runtime.
-- Provider-generic tasks, timers, and concurrent waits use `TaskProvider`, `TimeProvider`, and `moonpool_core::select!`; simulation observability uses named flat `tracing` events queried through `TraceQuery` ([ADR-0078](specs/adr/0078-adopt-moonpool-0-8-native-deterministic-runtime.md)).
+- Drives the same sans-io state machine as the tokio engine over `moonpool_core::Providers` (a bundle of `NetworkProvider`, `TimeProvider`, `TaskProvider`, `RandomProvider`, `StorageProvider`, `SystemProvider`).
+  Plug `TokioProviders` for production-style runs against a real broker, or `moonpool_sim::SimProviders` for Moonpool 0.9's native seeded executor, virtual clock, simulated network/storage, and reproducible chaos without an ambient Tokio runtime.
+- Provider-generic tasks, timers, and concurrent waits use `TaskProvider`, `TimeProvider`, and `moonpool_core::select!`; simulation observability uses named flat `tracing` events queried through `TraceQuery` ([ADR-0078](specs/adr/0078-adopt-moonpool-0-8-native-deterministic-runtime.md), carried forward by [ADR-0160](specs/adr/0160-upgrade-moonpool-to-0-9.md)).
 - TLS uses a local `rustls::ClientConnection` adapter ([`tls.rs`](crates/magnetar-runtime-moonpool/src/tls.rs)) that drives `read_tls` / `process_new_packets` / `write_tls` over the moonpool byte pipe — the handshake stays deterministic under chaos.
 - See [`docs/moonpool-engine.md`](docs/moonpool-engine.md) for the engine's surface, supervised reconnect, chaos test pack, and the tokio ↔ moonpool differential equivalence harness.
 
@@ -898,7 +898,7 @@ The public API is stable as of `1.0.0` and follows Semantic Versioning; the expe
 
 ## Validation
 
-The whole workspace builds against stable Rust 1.95 ([ADR-0124](specs/adr/0124-raise-msrv-to-rust-1-95.md)).
+The whole workspace builds against stable Rust 1.98 ([ADR-0161](specs/adr/0161-raise-msrv-to-rust-1-98.md)).
 
 ```sh
 # Build / lint / format

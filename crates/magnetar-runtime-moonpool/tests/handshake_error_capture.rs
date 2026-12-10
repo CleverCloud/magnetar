@@ -270,7 +270,8 @@ fn connect_plain_surfaces_handshake_failure_reason_from_broker_command_error() {
         .workload(client)
         .set_debug_seeds(vec![1, 2, 3, 42])
         .set_iterations(4)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
 
     let handled = *sessions_handled.lock();
     assert!(
@@ -317,7 +318,8 @@ fn connect_plain_bounds_oversized_broker_handshake_message() {
         .workload(client)
         .set_debug_seeds(vec![1, 2, 3, 42])
         .set_iterations(4)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
 
     let handled = *sessions_handled.lock();
     assert!(

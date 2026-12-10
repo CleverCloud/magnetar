@@ -1780,14 +1780,13 @@ fn handle_frame(
                 let shared_key = g
                     .consumers
                     .get_mut(&f.consumer_id)
-                    .map(|(_, c)| {
+                    .map_or_default(|(_, c)| {
                         c.permits = c.permits.saturating_add(i64::from(f.message_permits));
                         deps.consumer_permits
                             .lock()
                             .push((f.consumer_id, c.permits));
                         c.shared_key.clone()
-                    })
-                    .unwrap_or_default();
+                    });
                 // ADR-0103's modeled Shared aggregate is credited by the same grant.
                 // This is the only site that raises it; ADR-0108's close-then-re-subscribe
                 // does not make a net repair to a corrupted aggregate.
@@ -2382,8 +2381,7 @@ fn push_pending_shared(
                     let ack_set = dispatcher
                         .batch_unacked
                         .get(&entry_key)
-                        .map(|bits| bits_to_i64(bits))
-                        .unwrap_or_default();
+                        .map_or_default(|bits| bits_to_i64(bits));
                     let redelivery_count = dispatcher
                         .redelivery_counts
                         .get(&entry_key)

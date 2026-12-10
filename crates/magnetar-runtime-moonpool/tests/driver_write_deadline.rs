@@ -463,7 +463,8 @@ fn stalled_write_is_bounded_by_operation_timeout_sim() {
         .workload(client)
         .set_debug_seeds(vec![0x0370_0370_0370_0370_u64])
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
 
     let obs = obs.lock();
     assert!(
@@ -509,7 +510,8 @@ fn close_during_stalled_write_is_not_redialled_sim() {
         .workload(client)
         .set_debug_seeds(vec![0x0370_0370_0370_0370_u64])
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
 
     let obs = obs.lock();
     assert!(

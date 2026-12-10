@@ -1671,9 +1671,9 @@ Pass-2 (ADR-0037, commit `4a29ba9`) extended `ConsumerApi` with the 17 trait met
 
 Key properties:
 
-- The engine is generic over `moonpool_core::Providers`, which bundles `NetworkProvider`, `TimeProvider`, `TaskProvider`, `RandomProvider`, `StorageProvider`.
-  Plug `TokioProviders` for production-style runs against a real broker; plug `moonpool_sim::SimProviders` for Moonpool 0.8's native seeded executor, virtual clock, simulated network/storage, and reproducible chaos.
-- Provider-generic tasks, timers, and concurrent waits use `TaskProvider`, `TimeProvider`, and `moonpool_core::select!`; the simulation path does not require an ambient Tokio runtime ([ADR-0078](specs/adr/0078-adopt-moonpool-0-8-native-deterministic-runtime.md)).
+- The engine is generic over `moonpool_core::Providers`, which bundles `NetworkProvider`, `TimeProvider`, `TaskProvider`, `RandomProvider`, `StorageProvider`, `SystemProvider`.
+  Plug `TokioProviders` for production-style runs against a real broker; plug `moonpool_sim::SimProviders` for Moonpool 0.9's native seeded executor, virtual clock, simulated network/storage, and reproducible chaos.
+- Provider-generic tasks, timers, and concurrent waits use `TaskProvider`, `TimeProvider`, and `moonpool_core::select!`; the simulation path does not require an ambient Tokio runtime ([ADR-0078](specs/adr/0078-adopt-moonpool-0-8-native-deterministic-runtime.md), carried forward by [ADR-0160](specs/adr/0160-upgrade-moonpool-to-0-9.md)).
 - The driver consumes the same `magnetar-proto::Connection` state machine as the tokio engine — the differences are which byte pipe carries the I/O and which clock source the engine snapshots into `Connection::send(now, …)` / `flush_producer(now, …)` and into the `with_wall_clock_provider` slot.
 - TLS handshakes survive chaos with the same determinism as `magnetar-proto` itself — the adapter never blocks on a network call inside `process_new_packets`; reads and writes go through the byte pipe under simulation control.
 
@@ -2051,7 +2051,7 @@ Round-trip-encodes `BaseCommand` shapes and asserts re-decode equality.
 
 ## Build & validation
 
-Stable Rust **1.95** (workspace `rust-version` in `Cargo.toml`; see [ADR-0124](specs/adr/0124-raise-msrv-to-rust-1-95.md)).
+Stable Rust **1.98** (workspace `rust-version` in `Cargo.toml`; see [ADR-0161](specs/adr/0161-raise-msrv-to-rust-1-98.md)).
 
 ### Per-commit chain
 

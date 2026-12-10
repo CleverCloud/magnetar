@@ -1,6 +1,6 @@
 # ADR-0078 — Adopt Moonpool 0.8's native deterministic runtime
 
-- **Status**: Accepted
+- **Status**: Superseded by [ADR-0160](0160-upgrade-moonpool-to-0-9.md)
 - **Date**: 2026-07-16
 - **Decider**: Florentin Dubois
 - **Tags**: dependencies, moonpool, simulation, determinism, observability

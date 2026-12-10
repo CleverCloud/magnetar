@@ -411,7 +411,8 @@ fn flush_stays_pending_while_the_reset_snapshot_holds_an_unacknowledged_send() {
         .workload(FlushClient { obs: obs.clone() })
         .set_debug_seeds(vec![0x0451_f1a5_u64])
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
 
     let obs = obs.lock();
     assert_eq!(

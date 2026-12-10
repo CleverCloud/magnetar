@@ -23,7 +23,7 @@
 //!   timer driven by [`moonpool_core::TimeProvider::sleep`].
 //!
 //! `TokioProviders` maps those operations to Tokio.
-//! `moonpool_sim::SimProviders` maps them to Moonpool 0.8's seeded deterministic executor,
+//! `moonpool_sim::SimProviders` maps them to Moonpool 0.9's seeded deterministic executor,
 //! virtual clock, and simulated network, so simulation does not require an ambient Tokio runtime.
 //!
 //! ## TLS
@@ -366,7 +366,7 @@ pub struct ConnectionShared {
     /// [`Connection::new`] in [`Self::with_auth`].
     ///
     /// `AtomicU64` gives the sans-io closure a lock-free snapshot while
-    /// Moonpool 0.8's `TimeProvider: Send + Sync` advances it from the driver.
+    /// Moonpool 0.9's `TimeProvider: Send + Sync` advances it from the driver.
     pub wall_clock_ms: Arc<AtomicU64>,
     /// Pluggable monotonic-clock provider for callers that hand `Instant`
     /// values into the sans-io state machine

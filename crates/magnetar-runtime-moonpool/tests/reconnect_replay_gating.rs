@@ -1564,7 +1564,8 @@ fn transient_producer_open_retry_fires_under_virtual_time() {
         // chain re-runs the whole suite across 32 seeds for flakiness).
         .set_debug_seeds(vec![0x4101_5eed_u64])
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     // `run()` returning at all is the virtual-time proof: a host-clock retry
     // sleep would never advance the sim clock and the run would never
     // terminate. `check()` additionally pins the two-open / single-replay

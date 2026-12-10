@@ -605,7 +605,8 @@ fn helper_tasks_run_and_stop_on_the_simulated_moonpool_engine() {
         })
         .set_debug_seeds(vec![1_234_567_890_u64])
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     assert_eq!(
         trace.lock().clone(),
         Some(expected_trace()),

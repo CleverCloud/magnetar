@@ -1380,8 +1380,7 @@ impl Future for ProducerReadyFut {
                             // of the tokio engine's `EventWaitFut` arm.
                             let topic = conn
                                 .producer(handle)
-                                .map(|s| s.identity.topic.clone())
-                                .unwrap_or_default();
+                                .map_or_default(|s| s.identity.topic.clone());
                             tracing::warn!(
                                 handle = ?handle,
                                 topic = %topic,
@@ -2065,7 +2064,7 @@ mod tests {
         assert_eq!(producer.handle(), clone.handle());
         assert_eq!(producer.compression(), clone.compression());
 
-        // Moonpool 0.8 drives `SimProviders` workloads on its own executor,
+        // Moonpool 0.9 drives `SimProviders` workloads on its own executor,
         // with no ambient Tokio runtime. A producer-open waiter must therefore
         // be able to park without spawning a Tokio helper task.
         let pending_shared = ConnectionShared::new(ConnectionConfig::default());

@@ -2726,10 +2726,9 @@ impl Future for SubscribeAckedFut {
                     }) if handle == this.handle => {
                         // Broker-forced close — warn! per ADR-0054 §2.1.
                         // Mirror of the tokio engine's `EventWaitFut` arm.
-                        let (topic, subscription) = conn
-                            .consumer(handle)
-                            .map(|s| (s.identity.topic.clone(), s.identity.subscription.clone()))
-                            .unwrap_or_default();
+                        let (topic, subscription) = conn.consumer(handle).map_or_default(|s| {
+                            (s.identity.topic.clone(), s.identity.subscription.clone())
+                        });
                         tracing::warn!(
                             handle = ?handle,
                             topic = %topic,
@@ -5756,7 +5755,7 @@ mod tests {
         // re-exported via `magnetar_proto`.
         let _req = SubscribeRequest::default();
 
-        // Moonpool 0.8 drives `SimProviders` workloads on its own executor.
+        // Moonpool 0.9 drives `SimProviders` workloads on its own executor.
         // Subscribe readiness must park without spawning a Tokio helper task.
         let pending_shared = handshake_complete_shared();
         let pending_handle = pending_shared.inner.lock().subscribe(SubscribeRequest {

@@ -431,7 +431,8 @@ fn supervised_loop_redials_under_drop_accept_cycle_sweep_8_seeds() {
             9_999_999,
         ])
         .set_iterations(8)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
 
     // Cross-iteration totals: the supervised loop must have redialed (>= 2
     // accepts) and torn down more than one socket (>= 2 drops) somewhere
@@ -798,7 +799,8 @@ fn close_during_redial_dial_is_not_erased_by_reset() {
         .workload(client)
         .set_debug_seeds(vec![1])
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
 
     let stage = *stage.lock();
     let CloseStage::Judged { closed } = stage else {
@@ -974,7 +976,8 @@ fn anti_thrash_cooldown_sleep_is_not_counted_as_socket_lifetime() {
         .workload(client)
         .set_debug_seeds(vec![1])
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
 
     let stage = *stage.lock();
     let StormStage::Judged {
@@ -1268,7 +1271,8 @@ fn abandoned_socket_is_closed_before_the_redial_backoff() {
         .workload(client)
         .set_debug_seeds(vec![1])
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
 
     let observed = *observed.lock();
     let watch = *watch.lock();

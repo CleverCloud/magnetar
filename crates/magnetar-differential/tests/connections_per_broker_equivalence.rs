@@ -293,7 +293,7 @@ async fn connections_per_broker_fanout_is_engine_equivalent() {
     let tokio_layout = tokio_layout().await;
 
     // Retain the test's existing `LocalSet` wrapper to keep the two runner legs structurally
-    // isolated. Moonpool 0.8 does not require it; `TokioProviders` delegates Send-bound tasks to
+    // isolated. Moonpool 0.9 does not require it; `TokioProviders` delegates Send-bound tasks to
     // `tokio::spawn`.
     let local = tokio::task::LocalSet::new();
     let moonpool_layout = local.run_until(moonpool_layout()).await;

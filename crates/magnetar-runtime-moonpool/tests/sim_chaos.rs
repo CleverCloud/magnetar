@@ -58,7 +58,7 @@ mod common;
 use common::sweep_seeds;
 
 /// Stable event names shared by the in-sim actors (emitters) and invariants
-/// (consumers). Moonpool 0.8 captures named, flat `tracing` events inside an
+/// (consumers). Moonpool 0.9 captures named, flat `tracing` events inside an
 /// actor span carrying `ip`; invariants scan them via [`TraceQuery::since`].
 const SEND_EVENT_NAME: &str = "broker_sends";
 const DELIVER_EVENT_NAME: &str = "broker_delivers";
@@ -100,7 +100,7 @@ fn trace_occurs_before(first_seq: u64, second_seq: u64) -> bool {
 }
 
 /// Single-`poll_read` helper mirroring `src/transport.rs::read_into` — the
-/// in-sim broker reads off a `futures::io` stream (Moonpool 0.8 uses no
+/// in-sim broker reads off a `futures::io` stream (Moonpool 0.9 uses no
 /// raw tokio-io), where `AsyncReadExt::read` returns `0` on EOF and there is
 /// no `read_buf`. Appends what was read into `buf` and returns the count.
 async fn read_into<S: AsyncRead + Unpin>(
@@ -280,7 +280,7 @@ impl Workload for BrokerWorkload {
                     match accepted {
                         Ok((stream, _peer)) => {
                             *counter.lock() += 1;
-                            // Moonpool 0.8's `TaskProvider::JoinHandle` is an
+                            // Moonpool 0.9's `TaskProvider::JoinHandle` is an
                             // opaque `Future` with no `abort()`; we spawn the
                             // session via `spawn_task` (the Send-bounded sim
                             // spawn that replaced `spawn_local`) and drop the
@@ -558,7 +558,8 @@ fn sim_handshake_smoke() {
         .workload(BrokerWorkload::new())
         .workload(ClientWorkload::new())
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
 }
 
 /// 16-seed sweep — the actual chaos surface. Asserts no seed panics
@@ -571,7 +572,8 @@ fn sim_handshake_sweep_16_seeds() {
         .workload(ClientWorkload::new())
         .set_debug_seeds(sweep_seeds(16))
         .set_iterations(16)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
 }
 
 // Confirm the trait bounds compose — `MoonpoolEngine<SimProviders>` must
@@ -923,7 +925,7 @@ impl Workload for StatefulBrokerWorkload {
             .await
             .map_err(|e| SimulationError::InvalidState(format!("broker bind: {e}")))?;
 
-        // Moonpool 0.8 captures correctness facts via named `tracing` events
+        // Moonpool 0.9 captures correctness facts via named `tracing` events
         // inside actor spans; sessions carry the broker's sim IP so spawned
         // tasks can restore that attribution when they emit.
         let source = ctx.my_ip().to_owned();
@@ -1767,7 +1769,7 @@ const PRODUCE_COUNT: u32 = 8;
 const CHAOS_PRODUCE_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct ProducerConsumerWorkload {
-    // Moonpool 0.8's `Workload` is `Send + Sync`; the
+    // Moonpool 0.9's `Workload` is `Send + Sync`; the
     // per-run scratch state migrates `Rc<RefCell<…>>` → `Arc<Mutex<…>>`
     // and `Cell<bool>` → `AtomicBool` so the workload future is `Send`.
     sent: Arc<Mutex<Vec<u32>>>,
@@ -2086,7 +2088,8 @@ fn sim_chaos_produce_consume_with_invariants() {
         .invariant(HandleResolutionInvariant::with_config(swarm))
         .set_debug_seeds(sweep_seeds(1))
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     // The three continuous invariants (monotonic msg-id, ack-after-receive,
     // no-dup-on-acked) are *safety* properties: any breach lands in
     // `assertion_violations` (an `assert_always!` failure). Assert that's
@@ -2116,7 +2119,8 @@ fn sim_chaos_produce_consume_sweep_16_seeds() {
         .invariant(HandleResolutionInvariant::with_config(swarm))
         .set_debug_seeds(sweep_seeds(16))
         .set_iterations(16)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     // Safety invariants must hold on *every* seed (no `assert_always!`
     // breach across the sweep). The at-least-once liveness `check()` is
     // seed-timing-sensitive (a slow seed can exhaust a per-receive
@@ -2156,7 +2160,8 @@ fn sim_chaos_seed_2_does_not_hang() {
         .invariant(HandleResolutionInvariant::with_config(swarm))
         .set_debug_seeds(vec![2])
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     assert!(
         report.assertion_violations.is_empty(),
         "invariant violation(s): {report:?}"
@@ -2564,7 +2569,8 @@ fn sim_chaos_anti_thrash_drops_tcp_after_create_sweep_16_seeds() {
         .workload(AntiThrashClientWorkload::new(drops))
         .set_debug_seeds(sweep_seeds(16))
         .set_iterations(16)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     assert_eq!(
         report.failed_runs, 0,
         "anti-thrash cooldown must engage on every seed that actually thrashed: {report:?}"
@@ -2966,7 +2972,8 @@ fn sim_chaos_pulsar_proxy_multi_conn_sweep_8_seeds() {
         .workload(ProxyClientWorkload::new(sessions, diagnostics.clone()))
         .set_debug_seeds(sweep_seeds(8))
         .set_iterations(8)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     assert_eq!(
         report.successful_runs,
         8,
@@ -3011,7 +3018,8 @@ fn sim_chaos_pulsar_proxy_bootstrap_sub_seeds_362_363_364_367() {
             14_671_817_017_058_487_908,
         ])
         .set_iterations(4)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     assert_eq!(
         report.successful_runs,
         4,
@@ -3052,7 +3060,8 @@ fn sim_chaos_pulsar_proxy_rebootstrap_sub_seed_892() {
         .workload(ProxyClientWorkload::new(sessions, diagnostics.clone()))
         .set_debug_seeds(vec![3_734_608_893_952_018_932])
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     assert_eq!(
         report.successful_runs,
         1,
@@ -3091,7 +3100,8 @@ fn sim_chaos_pulsar_proxy_corrupted_broker_host_sub_seed_859() {
         .workload(ProxyClientWorkload::new(sessions, diagnostics.clone()))
         .set_debug_seeds(vec![275_959_541_064_554_753])
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     assert_eq!(
         report.successful_runs,
         1,
@@ -3224,7 +3234,8 @@ fn sim_chaos_produce_consume_corrupt_delivery_sub_seed_902() {
         .invariant(HandleResolutionInvariant::with_config(swarm))
         .set_debug_seeds(vec![5_794_240_658_554_191_539])
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     assert!(
         report.assertion_violations.is_empty(),
         "invariant violation(s): {report:?}"
@@ -3257,7 +3268,8 @@ fn sim_chaos_produce_consume_sub_seed_366() {
         .invariant(HandleResolutionInvariant::with_config(swarm))
         .set_debug_seeds(vec![16_011_264_899_749_977_182])
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     assert!(
         report.assertion_violations.is_empty(),
         "invariant violation(s): {report:?}"
@@ -3814,8 +3826,7 @@ impl SwizzleClogClientWorkload {
         // 1. No duplicate messages on unaffected consumers (id NOT in `restore_order`).
         let clogged: HashSet<u64> = spec
             .as_ref()
-            .map(|s| s.restore_order.iter().copied().collect())
-            .unwrap_or_default();
+            .map_or_default(|s| s.restore_order.iter().copied().collect());
         for (cid, msgs) in &snapshot {
             if clogged.contains(cid) {
                 continue;
@@ -4115,7 +4126,8 @@ fn sim_chaos_swizzle_clog_sweep_16_seeds() {
         .invariant(HandleResolutionInvariant::default())
         .set_debug_seeds(sweep_seeds(16))
         .set_iterations(16)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     assert!(
         report.assertion_violations.is_empty(),
         "swizzle invariant violation(s): {report:?}"
@@ -4147,7 +4159,8 @@ fn sim_chaos_swizzle_clog_smoke() {
         .invariant(MonotonicMsgIdInvariant::default())
         .invariant(HandleResolutionInvariant::default())
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     assert_eq!(
         report.failed_runs, 0,
         "swizzle smoke: the single iteration must satisfy the window properties: {report:?}"
@@ -4188,7 +4201,8 @@ fn sim_chaos_swizzle_clog_corrupted_setup_frame_sub_seeds() {
             3_907_019_257_459_817_873,
         ])
         .set_iterations(3)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     assert!(
         report.assertion_violations.is_empty(),
         "swizzle invariant violation(s): {report:?}"
@@ -4245,7 +4259,8 @@ fn sim_chaos_swizzle_clog_orphaned_and_preempted_sub_seeds() {
         .invariant(HandleResolutionInvariant::default())
         .set_debug_seeds(vec![3_891_654_041_110_413_884, 2_303_720_487_047_045_006])
         .set_iterations(2)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     assert!(
         report.assertion_violations.is_empty(),
         "swizzle invariant violation(s): {report:?}"
