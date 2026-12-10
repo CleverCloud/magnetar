@@ -63,8 +63,18 @@ fn retention_message() -> magnetar_proto::producer::OutgoingMessage {
     }
 }
 
+/// ADR-0159: observational events are opt-in. The retention leg reads the
+/// abandoned publish's `SendReceipt` event and the saturation test pins the
+/// cap, so both opt in.
+fn observing_config() -> ConnectionConfig {
+    ConnectionConfig {
+        emit_observational_events: true,
+        ..ConnectionConfig::default()
+    }
+}
+
 async fn run_tokio_retention(broker: &ScriptedBroker) -> magnetar_differential::EventStream {
-    let tokio = TokioClient::connect(&broker.pulsar_url(), ConnectionConfig::default())
+    let tokio = TokioClient::connect(&broker.pulsar_url(), observing_config())
         .await
         .expect("tokio connect");
     let consumer = tokio
@@ -143,10 +153,9 @@ async fn dropped_send_and_closed_consumer_leave_no_retained_state() {
     let broker = ScriptedBroker::bind().await.expect("broker bind");
     let tokio_stream = run_tokio_retention(&broker).await;
     let engine = MoonpoolEngine::new(TokioProviders::new());
-    let moonpool =
-        MoonpoolClient::connect_plain(&engine, &broker.host_port(), ConnectionConfig::default())
-            .await
-            .expect("moonpool connect");
+    let moonpool = MoonpoolClient::connect_plain(&engine, &broker.host_port(), observing_config())
+        .await
+        .expect("moonpool connect");
     let consumer = moonpool
         .subscribe(subscribe_request("retention-moonpool", None))
         .await
@@ -221,7 +230,7 @@ async fn dropped_send_and_closed_consumer_leave_no_retained_state() {
 #[tokio::test(flavor = "current_thread")]
 async fn ack_response_saturation_keeps_engine_streams_equivalent() {
     let broker = ScriptedBroker::bind().await.expect("broker bind");
-    let tokio = TokioClient::connect(&broker.pulsar_url(), ConnectionConfig::default())
+    let tokio = TokioClient::connect(&broker.pulsar_url(), observing_config())
         .await
         .expect("tokio connect");
     let consumer = tokio
@@ -240,10 +249,9 @@ async fn ack_response_saturation_keeps_engine_streams_equivalent() {
     tokio.close().await;
 
     let engine = MoonpoolEngine::new(TokioProviders::new());
-    let moonpool =
-        MoonpoolClient::connect_plain(&engine, &broker.host_port(), ConnectionConfig::default())
-            .await
-            .expect("moonpool connect");
+    let moonpool = MoonpoolClient::connect_plain(&engine, &broker.host_port(), observing_config())
+        .await
+        .expect("moonpool connect");
     let consumer = moonpool
         .subscribe(subscribe_request("cap-moonpool", None))
         .await

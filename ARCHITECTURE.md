@@ -114,7 +114,7 @@ Tokio-only helper methods still yield a clean compile error when called against 
 The `ConnectionEvent` stream is a single ordered queue, but the receive dispatch in `magnetar-proto::Connection` runs a thin classifier before emitting so callers see the most specific variant that matches the inbound frame.
 Two features use this pattern:
 
-- **Shadow-topic dispatch (PIP-180 / ADR-0033)** — when a consumer is shadow-attached via [`ConsumerState::set_shadow_metadata`](crates/magnetar-proto/src/consumer.rs) AND the inbound `MessageMetadata.replicated_from` is populated, the classifier emits `ConnectionEvent::MessageReceivedFromShadow` in place of `ConnectionEvent::Message`.
+- **Shadow-topic dispatch (PIP-180 / ADR-0033)** — when a consumer is shadow-attached via [`ConsumerState::set_shadow_metadata`](crates/magnetar-proto/src/consumer.rs) AND the inbound `MessageMetadata.replicated_from` is populated, the classifier emits `ConnectionEvent::MessageReceivedFromShadow` in place of `ConnectionEvent::Message` (both observational, so queued only when `ConnectionConfig::emit_observational_events` is set — [ADR-0159](specs/adr/0159-emit-observational-events-only-on-opt-in.md)).
   Regular (non-shadow) topics keep emitting `Message` — the wire path stays byte-identical.
 - **Replicated-subscription markers (PIP-33 / ADR-0034)** — markers carried in the payload of a `CommandMessage` with magic type `MarkerType::REPLICATED_SUBSCRIPTION_*` are intercepted by the consumer's receive path and re-emitted as `ConnectionEvent::ReplicatedSubscriptionMarkerObserved` rather than surfaced to user code as a regular `Message`.
 
@@ -946,8 +946,10 @@ Two independent mechanisms resolve a pending ack that would otherwise park its `
 
 Both mechanisms mirror the pre-existing per-producer `send_timeout` sweep in shape (two-phase collect-then-mutate over the pending map, then wake + record the outcome), and both also bump `ConsumerState::total_acks_failed` and push a `ConnectionEvent::AckResponse { request_id: Some(rid), result: Err(..) }` so the failure is observable through the same seams a real broker-rejected ack would use.
 
-The observational event queue bounds message, send, ACK, terminal lookup and partition-metadata events using `EVENT_QUEUE_OBSERVATIONAL_CAP` against the total queue length.
-At the bound, it drops and counts the observational event after settling the operation outcome; lookup redirects and other driver-facing events bypass this bound.
+Message, send, ACK, terminal lookup and partition-metadata events are _observational_: each one is queued after its delivery or operation outcome has already been settled through `pop_message` / `take_outcome`, and no runtime engine drains them.
+They are queued only when `ConnectionConfig::emit_observational_events` is set, default `false` ([ADR-0159](specs/adr/0159-emit-observational-events-only-on-opt-in.md), issue #942), so no production connection retains them — or the read blocks a queued `Message` clone would pin — until its next reconnect.
+For a caller that opts in, the queue bounds them using `EVENT_QUEUE_OBSERVATIONAL_CAP` against the total queue length.
+At the bound, it drops and counts the observational event after settling the operation outcome; lookup redirects and other driver-facing events bypass this bound and are queued whatever the knob says.
 
 **ACK outcome ownership.**
 An awaited ACK owns its outcome as soon as it is staged, including before its first poll; an ACK emitted for grouping or chunk cleanup has no outcome owner.

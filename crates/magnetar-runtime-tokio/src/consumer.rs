@@ -297,6 +297,11 @@ impl Consumer {
     /// rather than the regular
     /// [`magnetar_proto::ConnectionEvent::Message`].
     ///
+    /// The event is observational: the connection queues it only when its
+    /// `ConnectionConfig::emit_observational_events` is set (ADR-0159), which
+    /// neither engine does by default. Delivery through `receive()` is the same
+    /// either way.
+    ///
     /// Typically called by `Client::subscribe_shadow_aware` (or
     /// `magnetar::Client::subscribe` under the `admin` feature) after a
     /// `magnetar-admin` `get_shadow_source(topic)` lookup resolves a

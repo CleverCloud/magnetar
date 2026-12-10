@@ -60,7 +60,11 @@ fn chunk_meta(uuid: &str, total: i32, chunk_id: i32) -> pb::MessageMetadata {
 #[test]
 fn third_incomplete_chunked_message_evicts_oldest_at_cap_two() {
     let t0 = Instant::now();
-    let shared = ConnectionShared::new(ConnectionConfig::default());
+    let shared = ConnectionShared::new(ConnectionConfig {
+        // ADR-0159: reassembly is observed through `Message` events, so the test opts in.
+        emit_observational_events: true,
+        ..ConnectionConfig::default()
+    });
 
     {
         let mut conn = shared.inner.lock();

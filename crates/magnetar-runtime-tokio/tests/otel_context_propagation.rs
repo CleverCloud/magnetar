@@ -48,7 +48,12 @@ fn connected_frame() -> BytesMut {
 
 fn handshake_complete(at: Instant) -> Connection {
     let mut conn = Connection::new(
-        ConnectionConfig::default(),
+        // ADR-0159: these tests observe the `Message` / `MessageReceivedFromShadow`
+        // events, so the connection opts in to observational events.
+        ConnectionConfig {
+            emit_observational_events: true,
+            ..ConnectionConfig::default()
+        },
         std::sync::Arc::new(std::time::SystemTime::now),
     );
     conn.begin_handshake().expect("handshake");

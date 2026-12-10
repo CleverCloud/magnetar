@@ -192,6 +192,13 @@ pub enum ConnectionEvent {
     },
 
     /// An incoming message was delivered by the broker.
+    ///
+    /// Observational: queued only when
+    /// [`ConnectionConfig::emit_observational_events`](crate::ConnectionConfig::emit_observational_events)
+    /// is set, default off
+    /// ([ADR-0159](https://github.com/CleverCloud/magnetar/blob/main/specs/adr/0159-emit-observational-events-only-on-opt-in.md)).
+    /// The message itself is taken with
+    /// [`Connection::pop_message`](crate::Connection::pop_message) either way.
     Message {
         /// The consumer that received it.
         handle: ConsumerHandle,
@@ -217,6 +224,10 @@ pub enum ConnectionEvent {
     /// is non-breaking by convention (`ConnectionEvent` is treated as
     /// `#[non_exhaustive]` per ADR-0033's "new sum-variant is additive" risk
     /// note).
+    ///
+    /// Observational, like [`Self::Message`]: queued only when
+    /// [`ConnectionConfig::emit_observational_events`](crate::ConnectionConfig::emit_observational_events)
+    /// is set (ADR-0159).
     MessageReceivedFromShadow {
         /// The consumer that received it.
         handle: ConsumerHandle,
@@ -254,6 +265,11 @@ pub enum ConnectionEvent {
     },
 
     /// A `CommandSendReceipt` correlated with one of our pending publishes.
+    ///
+    /// Observational: queued only when
+    /// [`ConnectionConfig::emit_observational_events`](crate::ConnectionConfig::emit_observational_events)
+    /// is set (ADR-0159); the outcome is settled through
+    /// [`Connection::take_outcome`](crate::Connection::take_outcome) either way.
     SendReceipt {
         /// The producer that owns the publish.
         handle: ProducerHandle,
@@ -264,6 +280,11 @@ pub enum ConnectionEvent {
     },
 
     /// A `CommandSendError` correlated with one of our pending publishes.
+    ///
+    /// Observational: queued only when
+    /// [`ConnectionConfig::emit_observational_events`](crate::ConnectionConfig::emit_observational_events)
+    /// is set (ADR-0159); the outcome is settled through
+    /// [`Connection::take_outcome`](crate::Connection::take_outcome) either way.
     SendError {
         /// The producer that owns the publish.
         handle: ProducerHandle,
@@ -276,6 +297,11 @@ pub enum ConnectionEvent {
     },
 
     /// Response to a `CommandAck` request.
+    ///
+    /// Observational: queued only when
+    /// [`ConnectionConfig::emit_observational_events`](crate::ConnectionConfig::emit_observational_events)
+    /// is set (ADR-0159); the outcome is settled through
+    /// [`Connection::take_outcome`](crate::Connection::take_outcome) either way.
     AckResponse {
         /// Request id of the originating `CommandAck` (when set; the broker may omit it).
         request_id: Option<RequestId>,
@@ -284,6 +310,11 @@ pub enum ConnectionEvent {
     },
 
     /// Response to a `CommandLookupTopic` request.
+    ///
+    /// A `Connect` or `Failed` result is observational: queued only when
+    /// [`ConnectionConfig::emit_observational_events`](crate::ConnectionConfig::emit_observational_events)
+    /// is set (ADR-0159). A `Redirected` result is driver-facing and always
+    /// queued.
     LookupResponse {
         /// Request id of the originating `CommandLookupTopic`.
         request_id: RequestId,
@@ -292,6 +323,11 @@ pub enum ConnectionEvent {
     },
 
     /// Response to a `CommandPartitionedTopicMetadata` request.
+    ///
+    /// Observational: queued only when
+    /// [`ConnectionConfig::emit_observational_events`](crate::ConnectionConfig::emit_observational_events)
+    /// is set (ADR-0159); the outcome is settled through
+    /// [`Connection::take_outcome`](crate::Connection::take_outcome) either way.
     PartitionedMetadataResponse {
         /// Request id of the originating `CommandPartitionedTopicMetadata`.
         request_id: RequestId,

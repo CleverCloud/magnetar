@@ -1453,7 +1453,10 @@ impl ConsumerState {
     /// dispatch emits [`crate::event::ConnectionEvent::MessageReceivedFromShadow`]
     /// for every inbound entry whose [`pb::MessageMetadata::replicated_from`]
     /// is populated, instead of the regular
-    /// [`crate::event::ConnectionEvent::Message`].
+    /// [`crate::event::ConnectionEvent::Message`]. Both are observational events,
+    /// queued only when
+    /// [`ConnectionConfig::emit_observational_events`](crate::ConnectionConfig::emit_observational_events)
+    /// is set (ADR-0159).
     ///
     /// Sans-io: the metadata is supplied externally so `magnetar-proto` has
     /// no admin-REST dependency ([ADR-0004](../adr/0004-sans-io-protocol-core.md)).

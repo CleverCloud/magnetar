@@ -890,7 +890,10 @@ impl PulsarClient<crate::TokioEngine> {
     /// [`magnetar_runtime_tokio::Consumer::set_shadow_source`] so the receive
     /// path emits
     /// [`magnetar_proto::ConnectionEvent::MessageReceivedFromShadow`]
-    /// without an out-of-band lookup per message.
+    /// without an out-of-band lookup per message. That event is observational
+    /// and is queued only on a connection that sets
+    /// `ConnectionConfig::emit_observational_events` (ADR-0159), which the
+    /// façade does not.
     ///
     /// For regular (non-shadow) topics the call collapses to a plain
     /// `.consumer(topic).subscription(subscription_name).subscribe()`.

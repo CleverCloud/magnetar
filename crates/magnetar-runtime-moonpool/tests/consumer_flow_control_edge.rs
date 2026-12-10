@@ -225,7 +225,11 @@ fn drain_flow_permits(out: &mut Bytes) -> Vec<u32> {
 fn flow_control_replenishes_without_permit_underrun() {
     const RQ: usize = 8;
     let t0 = Instant::now();
-    let shared = ConnectionShared::new(ConnectionConfig::default());
+    let shared = ConnectionShared::new(ConnectionConfig {
+        // ADR-0159: delivery is counted through `Message` events, so the test opts in.
+        emit_observational_events: true,
+        ..ConnectionConfig::default()
+    });
     let handle = open_consumer(&shared, "persistent://public/default/flow", RQ, t0);
 
     // The initial flow granted exactly `RQ` permits to the broker.
@@ -344,7 +348,11 @@ fn flow_control_single_permit_window_never_underruns() {
     const RQ: usize = 1;
     const WINDOWS: u64 = 5;
     let t0 = Instant::now();
-    let shared = ConnectionShared::new(ConnectionConfig::default());
+    let shared = ConnectionShared::new(ConnectionConfig {
+        // ADR-0159: delivery is counted through `Message` events, so the test opts in.
+        emit_observational_events: true,
+        ..ConnectionConfig::default()
+    });
     let handle = open_consumer(&shared, "persistent://public/default/flow-edge", RQ, t0);
 
     assert_eq!(

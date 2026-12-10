@@ -1122,8 +1122,9 @@ fn terminalize_retry_request(
     }
 }
 
-/// Default size of the per-connection read buffer. Reads are non-blocking and append-style, so
-/// this is just the high-water mark before allocation grows.
+/// Capacity of each per-connection read block. Reads append into the block's spare capacity
+/// and every read is split off it (see the inbound arm of the driver loop), so one block serves
+/// many reads; a new block of this size is reserved once the current one is used up.
 const READ_BUFFER_CAPACITY: usize = 64 * 1024;
 
 /// Maximum bytes a driver loop iteration writes before giving the inbound
@@ -2074,10 +2075,20 @@ where
                 // internal `inbound` buffer is empty (the common case
                 // after a full-frame decode), the chunk is *swapped*
                 // into place with zero memcpy. Mid-frame fall-back
-                // re-uses the legacy `extend_from_slice` path. The
-                // local `read_buf` keeps a fresh empty
-                // `BytesMut::with_capacity(READ_BUFFER_CAPACITY)` for
-                // the next iteration (via `split()`'s O(1) move).
+                // re-uses the legacy `extend_from_slice` path.
+                //
+                // `split()` does NOT leave `read_buf` with a fresh allocation: it is an O(1)
+                // split of the SAME block, `chunk` taking the `n` bytes just read and
+                // `read_buf` keeping the block's unused tail as its spare capacity, so the
+                // next read lands in that tail. Only when the tail is used up does the next
+                // `read_buf()` reserve a new block (sized from the original
+                // `READ_BUFFER_CAPACITY` hint), and a block is freed only once every slice
+                // cut from it is gone. Decoded frames, and so a delivered message's payload
+                // `Bytes`, are zero-copy slices of `chunk` (or, on the mid-frame fall-back,
+                // of the proto's reallocated `inbound`), so a message that is kept alive
+                // keeps its whole block alive (issue #942). ADR-0159 stopped the connection
+                // itself from keeping such clones in its event queue; a message the
+                // application holds still pins its block.
                 let chunk = read_buf.split();
                 // Read-buffer postcondition: `read_buf` is drained via `split()` on every
                 // inbound-arm iteration and never appended to elsewhere, so it is empty when

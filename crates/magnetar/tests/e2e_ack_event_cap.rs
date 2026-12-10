@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Exercise bounded observations and terminal ownership against a real broker.
+//! Exercise observational events and terminal ownership against a real broker.
+//!
+//! Since ADR-0159 (issue #942) a connection queues the observational events
+//! (`Message`, `SendReceipt`, `AckResponse`, …) only when
+//! `ConnectionConfig::emit_observational_events` is set.
+//! `default_connection_retains_no_observational_events` pins that a default
+//! connection retains none of them past the cap; the other tests opt in because
+//! they observe those events, and pin the cap that still bounds an opted-in
+//! connection.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,7 +16,8 @@ use std::time::Duration;
 use magnetar::OutgoingMessage;
 use magnetar::proto::pb::command_subscribe::{InitialPosition, SubType};
 use magnetar::proto::{
-    ConnectionConfig, ConnectionEvent, CreateProducerRequest, PendingOpKey, SubscribeRequest,
+    ConnectionConfig, ConnectionEvent, CreateProducerRequest, LookupOutcome, PendingOpKey,
+    SubscribeRequest,
 };
 use magnetar::runtime_tokio::{Client, ConnectionShared};
 
@@ -20,16 +29,46 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const WAIT: Duration = Duration::from_secs(15);
 
 async fn direct_client(running: &common::pulsar::Running) -> TestResult<Client> {
+    client_with(running, true).await
+}
+
+/// `observe` sets `ConnectionConfig::emit_observational_events` (ADR-0159).
+async fn client_with(running: &common::pulsar::Running, observe: bool) -> TestResult<Client> {
     let socket =
         tokio::net::TcpStream::connect((running.host.as_str(), running.binary_port)).await?;
     Ok(Client::from_socket(
         socket,
         ConnectionConfig {
             memory_limit_bytes: 1024 * 1024,
+            emit_observational_events: observe,
             ..Default::default()
         },
     )
     .await?)
+}
+
+/// Drain every queued event and count the observational ones.
+fn queued_observational_events(shared: &ConnectionShared) -> usize {
+    let mut connection = shared.inner.lock();
+    let mut observational = 0;
+    while let Some(event) = connection.poll_event() {
+        if matches!(
+            event,
+            ConnectionEvent::Message { .. }
+                | ConnectionEvent::MessageReceivedFromShadow { .. }
+                | ConnectionEvent::SendReceipt { .. }
+                | ConnectionEvent::SendError { .. }
+                | ConnectionEvent::AckResponse { .. }
+                | ConnectionEvent::PartitionedMetadataResponse { .. }
+                | ConnectionEvent::LookupResponse {
+                    result: LookupOutcome::Connect { .. } | LookupOutcome::Failed { .. },
+                    ..
+                }
+        ) {
+            observational += 1;
+        }
+    }
+    observational
 }
 
 fn topic(prefix: &str) -> String {
@@ -52,6 +91,56 @@ async fn next_event(
         }
     })
     .await?)
+}
+
+/// Issue #942: with the default config, a connection that publishes, receives
+/// and acknowledges past the cap holds no observational event afterwards and
+/// has dropped none, so no received message stays pinned until reconnect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn default_connection_retains_no_observational_events() -> TestResult {
+    let broker = Pulsar::new(Broker::Default).advertise_container_address();
+    let running = broker.start().await?;
+    let topic = topic("magnetar-no-observation");
+    let client = client_with(&running, false).await?;
+    let consumer = client
+        .subscribe(SubscribeRequest {
+            topic: topic.clone(),
+            subscription: "no-observation".to_owned(),
+            sub_type: SubType::Exclusive,
+            initial_position: InitialPosition::Earliest,
+            ..Default::default()
+        })
+        .await?;
+    let producer = client
+        .open_producer(CreateProducerRequest {
+            topic,
+            ..Default::default()
+        })
+        .await?;
+    let total = magnetar::proto::conn::EVENT_QUEUE_OBSERVATIONAL_CAP + 100;
+    let payload = vec![0x42_u8; 1024];
+    for _ in 0..total {
+        tokio::time::timeout(WAIT, producer.send_bytes(payload.clone())).await??;
+    }
+    for _ in 0..total {
+        let message = tokio::time::timeout(WAIT, consumer.receive()).await??;
+        assert_eq!(message.payload.as_ref(), payload.as_slice());
+        tokio::time::timeout(WAIT, consumer.ack(message.message_id)).await??;
+    }
+    assert_eq!(
+        client.shared().inner.lock().dropped_observational_events(),
+        0,
+        "no observational event is emitted, so none is dropped"
+    );
+    assert_eq!(
+        queued_observational_events(client.shared()),
+        0,
+        "the connection retains no message, receipt, ACK response or lookup event"
+    );
+    producer.close().await?;
+    consumer.close().await?;
+    client.close().await;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

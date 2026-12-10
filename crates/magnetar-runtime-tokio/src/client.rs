@@ -3440,7 +3440,11 @@ mod tests {
     use super::*;
 
     fn ordinary_subscription_client_for_test() -> Client {
-        let shared = handshake_complete_shared();
+        // ADR-0159: these tests check the lookup observer event, so they opt in.
+        let shared = handshake_complete_shared_with_config(ConnectionConfig {
+            emit_observational_events: true,
+            ..ConnectionConfig::default()
+        });
         while shared.inner.lock().poll_event().is_some() {}
         let _ = shared.inner.lock().poll_transmit();
         Client::assemble(shared, None, None)

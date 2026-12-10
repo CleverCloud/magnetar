@@ -177,18 +177,27 @@ fn lock_and_run(conn: &mut Connection, t0: Instant) -> Vec<Surfaced> {
     surfaced
 }
 
+/// ADR-0159: the reassembled messages are observed through `Message` events,
+/// which are opt-in.
+fn observing_config() -> ConnectionConfig {
+    ConnectionConfig {
+        emit_observational_events: true,
+        ..ConnectionConfig::default()
+    }
+}
+
 #[test]
 fn bounded_chunk_reassembly_event_streams_agree() {
     let t0 = Instant::now();
 
     let tokio_stream = {
-        let shared = magnetar_runtime_tokio::ConnectionShared::new(ConnectionConfig::default());
+        let shared = magnetar_runtime_tokio::ConnectionShared::new(observing_config());
         let mut conn = shared.inner.lock();
         lock_and_run(&mut conn, t0)
     };
 
     let moonpool_stream = {
-        let shared = magnetar_runtime_moonpool::ConnectionShared::new(ConnectionConfig::default());
+        let shared = magnetar_runtime_moonpool::ConnectionShared::new(observing_config());
         let mut conn = shared.inner.lock();
         lock_and_run(&mut conn, t0)
     };
