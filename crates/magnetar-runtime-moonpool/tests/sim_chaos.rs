@@ -813,6 +813,10 @@ struct SharedBroker {
     /// flip can rewrite the topic string into one that still decodes, and
     /// accepting it would bind the consumer to a ledger nobody writes.
     served_topics: HashSet<String>,
+    /// Test-only fault (#941): the `sequence_id` whose first SEND this broker
+    /// drops without a receipt, so the client's `send_timeout` gives the send
+    /// up while the connection stays healthy. `None` in every chaos run.
+    swallow_send: Option<u64>,
 }
 
 impl SharedBroker {
@@ -830,6 +834,7 @@ impl SharedBroker {
         self.acked.clear();
         self.dedup.clear();
         self.served_topics.clear();
+        self.swallow_send = None;
     }
 }
 
@@ -893,12 +898,24 @@ impl SessionState {
 /// cursors survive the client's per-reconnect id churn (ADR-0055 §3).
 struct StatefulBrokerWorkload {
     shared: Arc<Mutex<SharedBroker>>,
+    /// Re-armed into [`SharedBroker::swallow_send`] on every iteration.
+    swallow_send: Option<u64>,
 }
 
 impl StatefulBrokerWorkload {
     fn new() -> Self {
         Self {
             shared: SharedBroker::new_shared(),
+            swallow_send: None,
+        }
+    }
+
+    /// A broker that never answers the first SEND carrying `sequence_id`
+    /// (#941): that publish resolves through the client's `send_timeout`.
+    fn swallowing_send(sequence_id: u64) -> Self {
+        Self {
+            swallow_send: Some(sequence_id),
+            ..Self::new()
         }
     }
 }
@@ -913,7 +930,9 @@ impl Workload for StatefulBrokerWorkload {
         // Reset the durable broker state per iteration — the same workload
         // instance is reused across every seed in a sweep, so a stale ledger /
         // cursor / dedup map from the previous seed would corrupt the next.
-        self.shared.lock().clear();
+        let mut shared = self.shared.lock();
+        shared.clear();
+        shared.swallow_send = self.swallow_send;
         Ok(())
     }
 
@@ -1059,6 +1078,10 @@ fn handle_stateful_frame(
                 };
                 let (entry_id, is_new) = {
                     let mut b = shared.lock();
+                    if b.swallow_send == Some(s.sequence_id) {
+                        b.swallow_send = None;
+                        return;
+                    }
                     // At-least-once dedup (ADR-0055 §3): an in-flight publish
                     // replayed across a reconnect (a02f401) re-arrives with the
                     // SAME `(topic, sequence_id)`. Re-emit the existing receipt
@@ -1772,8 +1795,15 @@ struct ProducerConsumerWorkload {
     // Moonpool 0.9's `Workload` is `Send + Sync`; the
     // per-run scratch state migrates `Rc<RefCell<…>>` → `Arc<Mutex<…>>`
     // and `Cell<bool>` → `AtomicBool` so the workload future is `Send`.
+    /// Payloads whose send the broker acknowledged: the at-least-once oracle.
+    /// A send the client gave up (`send timeout`, session lost, memory limit,
+    /// or the outer 5 s guard) is not here: the client reported it as failed,
+    /// so nothing obliges the broker to hold it (#941).
     sent: Arc<Mutex<Vec<u32>>>,
     received: Arc<Mutex<Vec<u32>>>,
+    /// Sends that resolved without a receipt in the current iteration. The
+    /// #941 regression reads it to prove its scenario happened.
+    given_up: Arc<AtomicU64>,
     completed: AtomicBool,
     /// ADR-0097: `true` forces [`SwarmConfig::baseline`] — the pre-swarm
     /// workload shape — instead of the per-seed draw. Sub-seed-pinning
@@ -1807,6 +1837,7 @@ impl ProducerConsumerWorkload {
         Self {
             sent: Arc::new(Mutex::new(Vec::new())),
             received: Arc::new(Mutex::new(Vec::new())),
+            given_up: Arc::new(AtomicU64::new(0)),
             completed: AtomicBool::new(false),
             force_baseline,
             swarm: SwarmConfigHandle::default(),
@@ -1820,6 +1851,17 @@ impl ProducerConsumerWorkload {
         self.swarm.clone()
     }
 
+    /// Shared counter of the iteration's given-up sends.
+    fn given_up_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.given_up)
+    }
+
+    /// Whether every acknowledged payload has been received.
+    fn all_sent_received(&self) -> bool {
+        let received: HashSet<u32> = self.received.lock().iter().copied().collect();
+        self.sent.lock().iter().all(|sent| received.contains(sent))
+    }
+
     /// The iteration's active config — populated by `setup()`.
     fn active_swarm(&self) -> SwarmConfig {
         self.swarm
@@ -1828,7 +1870,7 @@ impl ProducerConsumerWorkload {
             .expect("setup() draws the swarm config before run()/check()")
     }
 
-    /// Receive until every distinct payload is in hand, within the
+    /// Receive until every acknowledged payload is in hand, within the
     /// config's attempt budget (ADR-0097 effective weight: 4x
     /// `PRODUCE_COUNT` when `op.client_ack` is off, since every
     /// reconnect then redelivers the full ledger; 2x otherwise). Dedup
@@ -1847,7 +1889,7 @@ impl ProducerConsumerWorkload {
         let mut seen_ids: HashSet<(u64, u64)> = HashSet::new();
         let mut requested_redelivery = false;
         for _ in 0..(swarm.receive_budget_multiplier() * PRODUCE_COUNT) {
-            if self.received.lock().len() >= PRODUCE_COUNT as usize {
+            if self.all_sent_received() {
                 break;
             }
             let recv = time
@@ -1892,6 +1934,7 @@ impl Workload for ProducerConsumerWorkload {
         self.received.lock().clear();
         self.completed.store(false, Ordering::SeqCst);
         self.acks_attempted.store(0, Ordering::SeqCst);
+        self.given_up.store(0, Ordering::SeqCst);
         // ADR-0097: draw the iteration's swarm configuration — a pure
         // function of the iteration seed, consuming no RNG stream — before
         // the first operation (moonpool guarantees every setup() completes
@@ -1997,7 +2040,14 @@ impl Workload for ProducerConsumerWorkload {
                     },
                 );
             }
-            self.sent.lock().push(i);
+            // Only an acknowledged send binds the broker (#941). A given-up
+            // send may still have been persisted (its receipt was lost), so
+            // the consumer may see it; it is simply not required.
+            if matches!(send_result, Ok(Ok(_))) {
+                self.sent.lock().push(i);
+            } else {
+                self.given_up.fetch_add(1, Ordering::SeqCst);
+            }
         }
 
         // Receive until every distinct payload is in hand, within the
@@ -3239,6 +3289,42 @@ fn sim_chaos_produce_consume_corrupt_delivery_sub_seed_902() {
     assert!(
         report.assertion_violations.is_empty(),
         "invariant violation(s): {report:?}"
+    );
+    assert_eq!(report.successful_runs, 1, "report: {report:?}");
+    assert_eq!(report.failed_runs, 0, "report: {report:?}");
+}
+
+/// A send the client gives up is not owed to the consumer (#941). Seed
+/// `0x680d1c1392059959` against Moonpool 0.8 left the connection silent for
+/// two seconds: send 6 never reached the broker, resolved with
+/// `send timeout`, and the workload still required payload 6 at the consumer.
+/// Moonpool 0.9 no longer replays that schedule, so the broker here swallows
+/// the SEND for sequence id 6 on a healthy connection instead, which resolves
+/// the same send the same way on every seed.
+#[test]
+fn sim_chaos_produce_consume_given_up_send_is_not_owed_941() {
+    let client = ProducerConsumerWorkload::new_baseline();
+    let swarm = client.swarm_handle();
+    let given_up = client.given_up_handle();
+    let report = SimulationBuilder::new()
+        .run_time_budget(CHAOS_RUN_TIME_BUDGET)
+        .workload(StatefulBrokerWorkload::swallowing_send(6))
+        .workload(client)
+        .invariant(MonotonicMsgIdInvariant::with_config(swarm.clone()))
+        .invariant(AckAfterReceiveInvariant::with_config(swarm.clone()))
+        .invariant(NoDupOnAckedInvariant::with_config(swarm.clone()))
+        .invariant(HandleResolutionInvariant::with_config(swarm))
+        .set_debug_seeds(vec![0x680d_1c13_9205_9959])
+        .set_iterations(1)
+        .run()
+        .expect("valid simulation configuration");
+    assert!(
+        report.assertion_violations.is_empty(),
+        "invariant violation(s): {report:?}"
+    );
+    assert!(
+        given_up.load(Ordering::SeqCst) >= 1,
+        "the swallowed send must resolve without a receipt: {report:?}"
     );
     assert_eq!(report.successful_runs, 1, "report: {report:?}");
     assert_eq!(report.failed_runs, 0, "report: {report:?}");
