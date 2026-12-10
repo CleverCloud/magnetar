@@ -6,9 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-10
+
 ### Upgrading from 2.2
 
-- The two changes below alter public API and default behaviour, so the next release should be a minor bump (2.3.0), not a patch: `ConnectionConfig` is not `#[non_exhaustive]`, so the new public field breaks struct-literal construction, and `poll_event` changes its default output.
+- The two changes below alter public API and default behaviour, so this release is a minor bump, not a patch: `ConnectionConfig` is not `#[non_exhaustive]`, so the new public field breaks struct-literal construction, and `poll_event` changes its default output.
 - `ConnectionConfig` gains a public `emit_observational_events: bool` field (default `false`).
   A `ConnectionConfig` built with a struct literal needs the field or `..Default::default()`.
 - A caller that drives `magnetar-proto`'s `Connection` itself, or reads `Client::shared().inner` of a runtime client, no longer gets `ConnectionEvent::Message`, `MessageReceivedFromShadow`, `SendReceipt`, `SendError`, `AckResponse`, `PartitionedMetadataResponse` or a terminal `LookupResponse` from `poll_event` by default.
@@ -23,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   These events are now emitted only when `ConnectionConfig::emit_observational_events` is set, which no engine does, and the per-message clone is skipped entirely when it is off.
   `dropped_observational_events()` counts only drops at the cap of an opted-in connection, so it stays `0` by default.
   The tokio driver's comment claiming `read_buf.split()` leaves a fresh allocation is corrected in the tokio driver; the moonpool driver gains the same explanation. A message the application holds still pins its read block (`docs/follow-ups.md` §38).
+- **`serde` 1.0.229 → 1.0.230 and `serde_json` 1.0.154 → 1.0.157** in `Cargo.lock`: serde 1.0.229 is yanked and serde_json 1.0.154 is affected by RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659, which `cargo deny` reports.
 
 ## [2.2.1] - 2026-12-05
 
@@ -1567,7 +1570,8 @@ See the [parity matrix](README.md#java-client-parity-matrix) for the per-feature
 - Exposed `tls_allow_insecure_connection` and `tls_hostname_verification_enable` for Java parity, and cleared cargo-audit advisories (`time` 0.3.45 CVE, `rustls-pemfile` unmaintained).
   (2a9fafb, abc7aad)
 
-[Unreleased]: https://github.com/CleverCloud/magnetar/compare/v2.2.1...HEAD
+[Unreleased]: https://github.com/CleverCloud/magnetar/compare/v2.3.0...HEAD
+[2.3.0]: https://github.com/CleverCloud/magnetar/releases/tag/v2.3.0
 [2.2.1]: https://github.com/CleverCloud/magnetar/releases/tag/v2.2.1
 [2.2.0]: https://github.com/CleverCloud/magnetar/releases/tag/v2.2.0
 [2.1.0]: https://github.com/CleverCloud/magnetar/releases/tag/v2.1.0
