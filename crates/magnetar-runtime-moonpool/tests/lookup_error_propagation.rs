@@ -584,7 +584,8 @@ fn expired_deadline_does_not_enqueue_lookup() {
         })
         .set_debug_seeds(vec![1, 2, 3, 42])
         .set_iterations(4)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
 
     let errors = (*captured.lock()).unwrap_or_default();
     assert_eq!(
@@ -613,7 +614,8 @@ fn expired_deadline_does_not_enqueue_lookup() {
         })
         .set_debug_seeds(vec![42])
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
 
     assert_eq!(
         *captured.lock(),
@@ -649,7 +651,8 @@ fn expired_deadline_does_not_enqueue_lookup() {
         })
         .set_debug_seeds(vec![42])
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     assert_eq!(
         stalled_error.lock().as_deref(),
         Some("producer open exceeded operation_timeout"),
@@ -872,22 +875,28 @@ fn lookup_deadline_during_backoff_returns_last_error_without_reissue() {
         .workload(LookupBroker::new(LookupBehavior::AlwaysRetryableLookup {
             attempts: attempts.clone(),
         }))
-        // 5 ms / 50 ms is exact here: the simulation clock is virtual, so "the
+        // 10 ms / 50 ms is exact here: the simulation clock is virtual, so "the
         // deadline expires during the backoff" is decided by the scheduler
-        // rather than raced against a real TCP round-trip. The tokio mirror
-        // carries the same pair and gets the same guarantee from
-        // `start_paused` over a `tokio::io::duplex` transport — see the comment
-        // on `tokio_lookup_deadline_during_backoff_returns_last_error_without_reissue`.
+        // rather than raced against a real TCP round-trip. The deadline is
+        // 10 ms and not the tokio mirror's 5 ms because Moonpool 0.9 makes
+        // `accept` wait out a simulated latency of 1 to 6 ms, which falls
+        // inside the handshake window `operation_timeout` bounds (ADR-0160);
+        // 5 ms expired before the broker read CONNECT on seeds 1 and 2. The
+        // tokio mirror keeps 5 ms / 50 ms and gets the same guarantee from
+        // `start_paused` over a `tokio::io::duplex` transport, whose handshake
+        // costs no virtual time — see the comment on
+        // `tokio_lookup_deadline_during_backoff_returns_last_error_without_reissue`.
         // Neither side may be re-expressed over a real socket and a real clock.
         .workload(LookupDeadlineClient {
             captured_error: captured.clone(),
-            operation_timeout: Duration::from_millis(5),
+            operation_timeout: Duration::from_millis(10),
             initial_backoff: Duration::from_millis(50),
             max_retries: Some(1),
         })
         .set_debug_seeds(vec![1, 2, 3, 42])
         .set_iterations(4)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
 
     let errors = (*captured.lock()).unwrap_or_default();
     assert_eq!(
@@ -915,7 +924,8 @@ fn lookup_deadline_during_backoff_returns_last_error_without_reissue() {
         })
         .set_debug_seeds(vec![7])
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     assert_eq!(
         (*give_up_captured.lock()).unwrap_or_default(),
         1,
@@ -996,7 +1006,8 @@ fn partition_metadata_service_not_ready_retries_then_succeeds() {
         })
         .set_debug_seeds(vec![1, 2, 3, 42])
         .set_iterations(4)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
 
     assert!(
         captured.lock().is_none(),
@@ -1013,7 +1024,10 @@ fn partition_metadata_service_not_ready_retries_then_succeeds() {
         LookupBehavior::AlwaysRetryableMetadata {
             attempts: deadline_attempts.clone(),
         },
-        Duration::from_millis(5),
+        // 10 ms, not 5 ms: Moonpool 0.9's simulated accept latency (1 to 6 ms)
+        // falls inside the handshake window this deadline bounds (ADR-0160).
+        // It stays well under the 50 ms backoff the deadline must expire in.
+        Duration::from_millis(10),
         OperationRetryConfig {
             initial_backoff: Duration::from_millis(50),
             max_backoff: Duration::from_millis(50),
@@ -1087,7 +1101,8 @@ fn capture_metadata_outcome(
         })
         .set_debug_seeds(vec![11])
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     captured
         .lock()
         .clone()
@@ -1220,7 +1235,8 @@ fn lookup_service_not_ready_retries_then_opens_producer() {
         })
         .set_debug_seeds(vec![1, 2, 3, 42])
         .set_iterations(4)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
 
     assert!(
         captured.lock().is_none(),
@@ -1357,7 +1373,8 @@ fn lookup_failed_response_surfaces_bounded_broker_error() {
         .workload(client)
         .set_debug_seeds(vec![1, 2, 3, 42])
         .set_iterations(4)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
 
     let err = captured.lock().clone();
     let err = err.expect(
@@ -1386,7 +1403,8 @@ fn lookup_failed_response_surfaces_bounded_broker_error() {
         .workload(unexpected_client)
         .set_debug_seeds(vec![42])
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     let unexpected_error = unexpected_error
         .lock()
         .clone()
@@ -1418,7 +1436,8 @@ fn lookup_redirect_loop_surfaces_bounded_cap_error() {
         .workload(client)
         .set_debug_seeds(vec![1, 2, 3, 42])
         .set_iterations(4)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
 
     let err = captured.lock().clone();
     let err = err.expect(

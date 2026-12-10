@@ -89,7 +89,7 @@ fn broker_available_permits(stats: &TopicStats, subscription: &str) -> Vec<i64> 
         .get(subscription)
         .and_then(|sub| sub.get("consumers"))
         .and_then(serde_json::Value::as_array)
-        .map(|consumers| {
+        .map_or_default(|consumers| {
             consumers
                 .iter()
                 .filter_map(|consumer| {
@@ -99,7 +99,6 @@ fn broker_available_permits(stats: &TopicStats, subscription: &str) -> Vec<i64> 
                 })
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 /// Poll the broker until it reports a grant for all `expected` consumers, let

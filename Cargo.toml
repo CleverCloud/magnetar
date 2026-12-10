@@ -19,7 +19,7 @@ members = [
 [workspace.package]
 version       = "2.3.0"
 edition       = "2024"
-rust-version  = "1.95"
+rust-version  = "1.98"
 license       = "Apache-2.0"
 authors       = ["Florentin Dubois <florentin.dubois@clever-cloud.com>"]
 repository    = "https://github.com/CleverCloud/magnetar"
@@ -127,16 +127,16 @@ base64     = { version = "^0.23.1", default-features = false, features = ["std"]
 # requirements on hosts that don't enable Kerberos. See ADR-0029.
 libgssapi  = { version = "^0.11.0", default-features = false }
 
-# moonpool engine — `0.8.0` adds the deterministic executor, seeded
+# moonpool engine — the `0.9` line keeps the deterministic executor, seeded
 # `moonpool_core::select!`, provider-native tasks/time, and flat trace-event
-# queries used by the simulation suite. The lockfile stays the reproducibility
-# anchor for deterministic `(commit, seed)` replay under `--locked` validation
-# (ADR-0036).
-moonpool-core = "^0.8.0"
+# queries used by the simulation suite (ADR-0160); `moonpool-sim` 0.9 sets the
+# Rust 1.98 floor (ADR-0161). The lockfile stays the reproducibility anchor for
+# deterministic `(commit, seed)` replay under `--locked` validation (ADR-0036).
+moonpool-core = "^0.9.0"
 # moonpool-sim provides the deterministic SimProviders used by the
 # differential harness chaos pack (ADR-0024). It is pinned in lockstep with
 # moonpool-core because moonpool publishes the crates as one compatible set.
-moonpool-sim = "^0.8.0"
+moonpool-sim = "^0.9.0"
 
 # Admin REST + CLI. The TLS sub-feature (`rustls` vs `rustls-no-provider`,
 # renamed from `rustls-tls` / `rustls-tls-no-provider` in reqwest 0.13) is
@@ -175,7 +175,7 @@ socket2 = "^0.6.5"
 tempfile       = "^3.27.0"
 wiremock       = "^0.6.5"
 # `async-trait` is needed by moonpool-sim's `Workload` trait. Pinned to the
-# compatible major version moonpool-sim 0.8 transitively depends on.
+# compatible major version moonpool-sim 0.9 transitively depends on.
 async-trait    = "^0.1.92"
 
 [workspace.lints.rust]

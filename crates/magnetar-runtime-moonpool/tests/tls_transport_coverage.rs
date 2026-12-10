@@ -386,7 +386,7 @@ async fn spawn_drop_after_tls_fixture() -> TlsFixture {
 ///
 /// `TokioProviders` spawns the driver through `tokio::spawn`.
 /// The existing `LocalSet` keeps this fixture's current-thread test structure but is not a
-/// Moonpool 0.8 runtime requirement.
+/// Moonpool 0.9 runtime requirement.
 #[tokio::test(flavor = "current_thread")]
 async fn connect_tls_completes_handshake_then_drives_pulsar_connected() {
     let local = tokio::task::LocalSet::new();

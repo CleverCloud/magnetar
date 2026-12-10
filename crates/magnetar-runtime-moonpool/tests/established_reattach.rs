@@ -1580,7 +1580,8 @@ fn established_reattach_survives_a_long_unload_under_virtual_time() {
         })
         .set_debug_seeds(vec![1, 2])
         .set_iterations(2)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     assert_eq!(
         report.failed_runs, 0,
         "every simulated run recovers: {report:?}"

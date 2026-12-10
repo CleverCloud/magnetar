@@ -16,7 +16,7 @@
 //! Why this is Moonpool territory: the probe loop is driven by
 //! [`moonpool_core::TaskProvider::spawn_task`] and
 //! [`moonpool_core::TimeProvider::sleep`].
-//! `SimProviders` therefore drives it on Moonpool 0.8's native deterministic executor and virtual
+//! `SimProviders` therefore drives it on Moonpool 0.9's native deterministic executor and virtual
 //! clock, while this focused policy test uses `TokioProviders` on the production-shaped path.
 
 use std::future::Future as _;

@@ -1842,8 +1842,7 @@ fn find_container_chains(contents: &str) -> Vec<ContainerChain> {
         let line = contents[..i].bytes().filter(|b| *b == b'\n').count() + 1;
         let repos = split_top_level_args(&ctor_args)
             .first()
-            .map(|arg| resolve_image_repos(arg, &consts, &fns))
-            .unwrap_or_default();
+            .map_or_default(|arg| resolve_image_repos(arg, &consts, &fns));
 
         let mut started = false;
         let mut caps_memory = false;

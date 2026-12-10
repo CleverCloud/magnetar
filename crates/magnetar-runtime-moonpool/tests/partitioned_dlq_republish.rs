@@ -238,8 +238,7 @@ fn property(metadata: &pb::MessageMetadata, key: &str) -> String {
         .properties
         .iter()
         .find(|property| property.key == key)
-        .map(|property| property.value.clone())
-        .unwrap_or_default()
+        .map_or_default(|property| property.value.clone())
 }
 
 fn observe_send(frame: &magnetar_proto::Frame) -> (WireEvent, u64, u64) {

@@ -693,7 +693,8 @@ fn sim_delayed_marker_is_observed() {
         // deterministic.
         .set_debug_seeds(vec![SMOKE_HAPPY_SEED])
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     assert!(report.successful_runs >= 1, "report: {report:?}");
     assert_eq!(report.failed_runs, 0, "report: {report:?}");
     // The single-seed smoke runs the chaos-free happy path: the one seed must
@@ -729,7 +730,8 @@ fn sim_delayed_marker_is_observed_sweep_16_seeds() {
         .workload(client)
         .set_debug_seeds(sweep_seeds(16))
         .set_iterations(16)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     // No seed may hang the marker accessor (the lost-wakeup bug returns a hard
     // `Err`, landing in `failed_runs`); chaos-severed runs resolve to a bounded
     // `Severed` outcome and stay out of `failed_runs`.
@@ -766,7 +768,8 @@ fn sim_delayed_marker_regression_365_sub_seed_6405417372729688799() {
         .workload(client)
         .set_debug_seeds(vec![6_405_417_372_729_688_799])
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     assert_eq!(report.failed_runs, 0, "report: {report:?}");
 }
 
@@ -793,6 +796,7 @@ fn sim_delayed_marker_regression_368_sub_seed_7383837303657982387() {
         .workload(client)
         .set_debug_seeds(vec![7_383_837_303_657_982_387])
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     assert_eq!(report.failed_runs, 0, "report: {report:?}");
 }

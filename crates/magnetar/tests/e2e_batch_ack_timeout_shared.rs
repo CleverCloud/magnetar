@@ -136,7 +136,7 @@ fn broker_available_permits(stats: &TopicStats, subscription: &str) -> Vec<i64> 
     subscription_stats(stats, subscription)
         .and_then(|sub| sub.get("consumers"))
         .and_then(serde_json::Value::as_array)
-        .map(|consumers| {
+        .map_or_default(|consumers| {
             consumers
                 .iter()
                 .filter_map(|consumer| {
@@ -146,7 +146,6 @@ fn broker_available_permits(stats: &TopicStats, subscription: &str) -> Vec<i64> 
                 })
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 /// An `i64` field of the subscription object, or `None` while it is absent.

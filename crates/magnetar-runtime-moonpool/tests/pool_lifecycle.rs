@@ -595,7 +595,8 @@ fn moonpool_pooled_proxy_connection_opens_and_tears_down_clean_smoke() {
         // the mercy of an unlucky bit-flip (issue #309).
         .set_debug_seeds(vec![SMOKE_SEED])
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     assert_eq!(
         report.iterations, 1,
         "expected exactly one iteration to be dispatched and terminate: {report:?}",
@@ -632,7 +633,8 @@ fn moonpool_pooled_proxy_connection_opens_and_tears_down_clean_sweep_8_seeds() {
         .workload(ClientWorkload::new(sessions, outcomes.clone()))
         .set_debug_seeds(seeds)
         .set_iterations(iterations)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     assert_eq!(
         report.iterations, iterations,
         "every seed must be dispatched and terminate (no silent hang): {report:?}",

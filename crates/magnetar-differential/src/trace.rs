@@ -651,7 +651,7 @@ pub fn compressed_batch_message(
         BatchLayout::Legacy => {
             let members: Vec<Vec<u8>> = payloads
                 .iter()
-                .map(|p| compress(codec, p).map(|m| m.to_vec()).unwrap_or_default())
+                .map(|p| compress(codec, p).map_or_default(|m| m.to_vec()))
                 .collect();
             let total = members.iter().map(Vec::len).sum();
             (pack_batch_body(&members), total)

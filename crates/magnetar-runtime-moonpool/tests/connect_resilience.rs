@@ -331,7 +331,8 @@ fn moonpool_connect_hang_is_bounded_smoke() {
         .workload(BrokerWorkload)
         .workload(ClientWorkload::new())
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     // `run()` returning at all is the termination proof. The per-iteration
     // `check()` already rejected a `None` (silent-park) outcome, so a
     // successful run here means the dial resolved to a bounded outcome.
@@ -356,7 +357,8 @@ fn moonpool_connect_hang_is_bounded_sweep_16_seeds() {
         .workload(ClientWorkload::new())
         .set_debug_seeds(sweep_seeds(16))
         .set_iterations(16)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     assert_eq!(
         report.iterations, 16,
         "every seed must be dispatched and terminate (no silent hang): {report:?}",
@@ -520,7 +522,8 @@ fn moonpool_silent_broker_handshake_is_bounded() {
         .workload(SilentBrokerWorkload)
         .workload(HandshakeTimeoutClientWorkload::new())
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     // `run()` returning at all is the termination proof; `check()` already
     // rejected a silent park (`None`), a spurious `Connected`, and any
     // bounded error that was not specifically a TimedOut operation_timeout.
@@ -595,7 +598,8 @@ fn moonpool_silent_broker_error_is_timed_out_io() {
             kind: captured_kind.clone(),
         })
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     assert_eq!(report.iterations, 1, "run must terminate: {report:?}");
 
     assert_eq!(

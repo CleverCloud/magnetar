@@ -1,6 +1,6 @@
 # ADR-0124 — Raise the MSRV to Rust 1.95
 
-- **Status**: Accepted
+- **Status**: Superseded by [ADR-0161](0161-raise-msrv-to-rust-1-98.md)
 - **Date**: 2026-10-29
 - **Decider**: Florentin Dubois
 - **Tags**: toolchain, msrv, dependencies, parking-lot

@@ -145,10 +145,7 @@ fn transmitted(conn: &mut Connection) -> Vec<Sent> {
             kind: frame.command.r#type,
             sequence_id: frame.command.send.as_ref().map(|send| send.sequence_id),
             open_request_id: frame.command.producer.as_ref().map(|open| open.request_id),
-            body: frame
-                .payload
-                .map(|payload| payload.body)
-                .unwrap_or_default(),
+            body: frame.payload.map_or_default(|payload| payload.body),
         });
     }
     sent

@@ -435,7 +435,8 @@ fn canary_receipt_not_starved_by_perpetual_driver_waker() {
         .workload(client)
         .set_debug_seeds(vec![0x0303_0303_0303_0303_u64])
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
 
     let handled = *sessions.lock();
     assert!(

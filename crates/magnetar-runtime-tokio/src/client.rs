@@ -3260,8 +3260,7 @@ impl Future for EventWaitFut {
                                 // surfaces `Closed` and the caller decides.
                                 let topic = conn
                                     .producer(handle)
-                                    .map(|s| s.identity.topic.clone())
-                                    .unwrap_or_default();
+                                    .map_or_default(|s| s.identity.topic.clone());
                                 tracing::warn!(
                                     handle = ?handle,
                                     topic = %topic,
@@ -3292,12 +3291,10 @@ impl Future for EventWaitFut {
                         if let EventMatcher::SubscribeAcked(h, _, _) = this.matcher {
                             if h == handle {
                                 // Broker-forced close — warn! per ADR-0054 §2.1.
-                                let (topic, subscription) = conn
-                                    .consumer(handle)
-                                    .map(|s| {
+                                let (topic, subscription) =
+                                    conn.consumer(handle).map_or_default(|s| {
                                         (s.identity.topic.clone(), s.identity.subscription.clone())
-                                    })
-                                    .unwrap_or_default();
+                                    });
                                 tracing::warn!(
                                     handle = ?handle,
                                     topic = %topic,

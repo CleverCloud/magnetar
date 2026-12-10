@@ -479,7 +479,8 @@ fn driver_loop_send_timeout_fires_against_virtual_clock() {
         .workload(client)
         .set_debug_seeds(vec![1_234_567_890_u64])
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
 
     let handled = *sessions.lock();
     assert!(
@@ -531,7 +532,8 @@ fn driver_loop_default_send_timeout_fires_against_virtual_clock() {
         .workload(client)
         .set_debug_seeds(vec![1_234_567_890_u64])
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
 
     let handled = *sessions.lock();
     assert!(

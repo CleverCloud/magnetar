@@ -3,13 +3,13 @@
 [`magnetar-runtime-moonpool`](../crates/magnetar-runtime-moonpool) is the provider-generic engine used for deterministic simulation.
 It drives the same sans-io `magnetar-proto::Connection` state machine as the tokio engine while routing networking, time, task scheduling, randomness, and storage through Moonpool providers.
 
-This document is the canonical description of the Moonpool 0.8 runtime boundary, engine surface, TLS adapter, deterministic chaos pack, and differential equivalence harness.
+This document is the canonical description of the Moonpool 0.9 runtime boundary, engine surface, TLS adapter, deterministic chaos pack, and differential equivalence harness.
 
 For the production engine and the workspace-wide architecture, see [`../ARCHITECTURE.md`](../ARCHITECTURE.md) (its [Overview](../ARCHITECTURE.md#overview) section is the 10-minute read).
 
 ## What moonpool is
 
-[`moonpool-sim`](https://crates.io/crates/moonpool-sim) 0.8 is a deterministic simulation engine with a single-threaded seeded executor.
+[`moonpool-sim`](https://crates.io/crates/moonpool-sim) 0.9 is a deterministic simulation engine with a single-threaded seeded executor.
 Application code talks to [`moonpool_core::Providers`], a bundle of:
 
 - `NetworkProvider` — TCP-shaped byte pipes.
@@ -17,6 +17,7 @@ Application code talks to [`moonpool_core::Providers`], a bundle of:
 - `TaskProvider` — Tokio or deterministic-executor task spawning.
 - `RandomProvider` — seeded RNG.
 - `StorageProvider` — file I/O.
+- `SystemProvider` — CPU and disk counters.
 
 Under simulation each provider is virtualised so a given seed replays bit-for-bit.
 `magnetar-runtime-moonpool` plugs the engine onto a `Providers` bundle of the caller's choosing:
@@ -30,7 +31,7 @@ The published library target depends on `moonpool-core`; the crate's test suite 
 
 ## Determinism boundary
 
-[ADR-0078](../specs/adr/0078-adopt-moonpool-0-8-native-deterministic-runtime.md) makes the provider boundary authoritative for code that runs under either provider bundle.
+[ADR-0078](../specs/adr/0078-adopt-moonpool-0-8-native-deterministic-runtime.md) made the provider boundary authoritative for code that runs under either provider bundle, and [ADR-0160](../specs/adr/0160-upgrade-moonpool-to-0-9.md) carries it forward unchanged to Moonpool 0.9.
 
 - Runtime tasks are spawned through `TaskProvider::spawn_task`.
   The façade's helper tasks (the `TableView` drain and the auto-update partition tickers) reach the client's providers through `BackgroundApi` ([ADR-0139](../specs/adr/0139-spawn-and-pace-facade-helper-tasks-through-the-clients-providers.md)) and stop cooperatively, because a `TaskProvider` join handle cannot cancel its task.
@@ -46,7 +47,7 @@ The published library target depends on `moonpool-core`; the crate's test suite 
 
 Simulation observability uses the production `tracing` vocabulary.
 Actors emit constant-name events with flat structured fields inside a span carrying `ip`; invariants read `TraceEvent` values through `TraceQuery::since` or `TraceQuery::snapshot`.
-Moonpool 0.8 therefore requires no `TrailQuery`, `TrailQueryExt`, `Valuable`, or Serde payload bridge.
+Moonpool 0.9 therefore requires no `TrailQuery`, `TrailQueryExt`, `Valuable`, or Serde payload bridge.
 
 ## Engine surface
 
@@ -120,7 +121,7 @@ Equivalence is asserted through the differential harness per [ADR-0024](../specs
 ## Transport + vectored writes
 
 The engine's transport adapter ([`crates/magnetar-runtime-moonpool/src/transport.rs`](../crates/magnetar-runtime-moonpool/src/transport.rs)) drives the `moonpool_core::NetworkProvider::TcpStream` directly.
-Moonpool 0.8's stream bounds use the **`futures::io::{AsyncRead, AsyncWrite}`** traits rather than `tokio::io` ([ADR-0078](../specs/adr/0078-adopt-moonpool-0-8-native-deterministic-runtime.md)).
+Moonpool 0.9's stream bounds use the **`futures::io::{AsyncRead, AsyncWrite}`** traits rather than `tokio::io` ([ADR-0078](../specs/adr/0078-adopt-moonpool-0-8-native-deterministic-runtime.md), [ADR-0160](../specs/adr/0160-upgrade-moonpool-to-0-9.md)).
 `TokioNetworkProvider` wraps its `tokio::net::TcpStream` in [`tokio_util::compat::Compat`](https://docs.rs/tokio-util/latest/tokio_util/compat/struct.Compat.html) to bridge the two ecosystems.
 The transport adapter therefore imports the `futures::io` ext traits (`AsyncReadExt` / `AsyncWriteExt`) accordingly.
 
@@ -316,7 +317,7 @@ Equivalence holds across the vectored-write change because the comparison is on 
 The segment-granular delivery events are a `SimProviders`-only refinement and do not perturb the `TokioProviders`-backed differential trace.
 
 The Moonpool runner awaits engine work directly on the ambient Tokio runtime.
-Moonpool 0.8's `TokioTaskProvider` uses `tokio::spawn`, while `SimTaskProvider` uses Moonpool's deterministic executor; both satisfy the same `Send`-bound `TaskProvider` contract.
+Moonpool 0.9's `TokioTaskProvider` uses `tokio::spawn`, while `SimTaskProvider` uses Moonpool's deterministic executor; both satisfy the same `Send`-bound `TaskProvider` contract.
 
 ## What is _not_ yet exercised under simulation
 

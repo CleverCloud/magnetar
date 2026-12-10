@@ -1050,7 +1050,7 @@ impl<P: Providers> Routing<P> {
     ///   `(broker_url, bootstrap host:port)` with `CommandConnect.proxy_to_broker_url =
     ///   Some(broker_url)`.
     ///
-    /// **Provider-native single-flight dialing**: Moonpool 0.8 makes network-provider futures
+    /// **Provider-native single-flight dialing**: Moonpool 0.9 makes network-provider futures
     /// `Send`.
     /// The pool still owns each dial in one [`moonpool_core::TaskProvider::spawn_task`] task so
     /// racing producer or consumer opens share the same pending result under both

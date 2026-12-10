@@ -178,8 +178,7 @@ fn pop_last_command_send(conn: &mut Connection) -> (pb::CommandSend, pb::Message
                 let meta = frame
                     .payload
                     .as_ref()
-                    .map(|p| p.metadata.clone())
-                    .unwrap_or_default();
+                    .map_or_default(|p| p.metadata.clone());
                 last = Some((send, meta));
             }
         }

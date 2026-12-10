@@ -1171,7 +1171,12 @@ impl Workload for ProviderAggregateClient {
                 return Err(provider_invalid(error.to_string()));
             }
         };
-        let receiver_budget = magnetar_proto::ReceiverBudget::bytes(16 * 1024 * 1024)
+        // A growing budget, the default of ADR-0141: a fixed 16 MiB holds one
+        // FLOW permit, and under Moonpool 0.9 the two segments open at distinct
+        // simulated instants, so the first keeps the permit and the second
+        // parks in `OpenBlocked(Budget)` forever (the documented residual of
+        // explicit budgets, see `ReceiverBudget::bytes`). ADR-0160 records it.
+        let receiver_budget = magnetar_proto::ReceiverBudget::growing_bytes(16 * 1024 * 1024)
             .map_err(|error| SimulationError::InvalidState(error.to_string()))?;
         let consumer = match time
             .timeout(
@@ -1307,7 +1312,8 @@ fn scalable_aggregate_runs_on_sim_providers_across_seeded_schedules() {
         .run_time_budget(PROVIDER_RUN_BUDGET)
         .set_debug_seeds(sweep_seeds(PROVIDER_SEED_COUNT))
         .set_iterations(PROVIDER_SEED_COUNT)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     assert_eq!(report.failed_runs, 0, "report: {report:?}");
     assert_eq!(
         report.successful_runs, PROVIDER_SEED_COUNT,

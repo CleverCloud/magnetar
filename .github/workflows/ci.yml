@@ -458,10 +458,10 @@ jobs:
       - run: cargo run --manifest-path xtask/Cargo.toml -- check-e2e-fixture
 
   msrv:
-    name: msrv (1.95)
+    name: msrv (1.98)
     # Pin-check against the workspace MSRV declared in `Cargo.toml`
-    # (`[workspace.package] rust-version = "1.95"`). Builds the whole
-    # workspace with `--all-features` on Rust 1.95 so that
+    # (`[workspace.package] rust-version = "1.98"`). Builds the whole
+    # workspace with `--all-features` on Rust 1.98 so that
     # accidental use of newer language or `std` features fails CI rather
     # than slipping into a release. Mirrors the `build` job but with the
     # toolchain pinned exactly to the MSRV, not the rolling stable.
@@ -471,7 +471,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: dtolnay/rust-toolchain@1.98.0
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v0-rust-${{ runner.environment }}

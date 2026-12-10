@@ -8,7 +8,7 @@
 //! [`EventStream`].
 //!
 //! The engine work runs directly on the ambient Tokio runtime.
-//! Moonpool 0.8's [`TokioProviders`] task provider is `Send`-bound and delegates to
+//! Moonpool 0.9's [`TokioProviders`] task provider is `Send`-bound and delegates to
 //! `tokio::spawn`, so the driver runs normally on both current-thread and multi-thread Tokio
 //! runtimes.
 //! Native deterministic-executor coverage belongs to the runtime crate's `SimProviders` chaos
@@ -37,7 +37,7 @@ fn partition_topic(base: &str, partition: i32) -> String {
 /// `host:port` string, NOT a `pulsar://` URL.
 ///
 /// The engine work awaits directly on the ambient Tokio runtime.
-/// Moonpool 0.8's [`TokioProviders`] task provider is `Send`-bound and uses `tokio::spawn`, so the
+/// Moonpool 0.9's [`TokioProviders`] task provider is `Send`-bound and uses `tokio::spawn`, so the
 /// driver task is woken normally by the sans-io waker slab.
 ///
 /// # Errors

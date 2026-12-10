@@ -559,7 +559,8 @@ fn moonpool_producer_memory_limit_fail_immediately_smoke() {
         .workload(client)
         .set_debug_seeds(vec![SMOKE_SEED])
         .set_iterations(1)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     // `run()` returning, with `check()` rejecting any non-(Ok, rejected)
     // outcome, is the proof: a regression that dropped the reservation
     // (over-limit send slipping through) or wrongly rejected the
@@ -600,7 +601,8 @@ fn moonpool_producer_memory_limit_fail_immediately_sweep_8_seeds() {
         .workload(client)
         .set_debug_seeds(sweep_seeds(8))
         .set_iterations(8)
-        .run();
+        .run()
+        .expect("valid simulation configuration");
     assert_eq!(
         report.iterations, 8,
         "every seed must be dispatched and terminate: {report:?}",
