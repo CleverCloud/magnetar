@@ -28,9 +28,10 @@
 //!    ack-free;
 //! 3. once the consumer is closed (broker `CloseConsumer`), the drain seam reports closed and
 //!    yields no further message — the clean-shutdown signal the poller breaks its loop on.
-//! 4. driving that same never-`poll_event` drain past `EVENT_QUEUE_OBSERVATIONAL_CAP` leaves the
-//!    observational event queue bounded (the excess is dropped and counted) while `pop_message`
-//!    still yields every message — issue #413, the cap buys memory safety and costs no delivery.
+//! 4. on a connection that opts in to observational events (ADR-0159), driving that same
+//!    never-`poll_event` drain past `EVENT_QUEUE_OBSERVATIONAL_CAP` leaves the observational event
+//!    queue bounded (the excess is dropped and counted) while `pop_message` still yields every
+//!    message — issue #413, the cap buys memory safety and costs no delivery.
 //!
 //! No driver task, no TCP listener, no wall clock — same shape as
 //! `consumer_flow_control_edge.rs`. The moonpool sibling pins the identical
@@ -304,6 +305,10 @@ fn listener_drain_stops_cleanly_on_consumer_close() {
 /// `poll_event` — then assert the excess was dropped and counted, and that
 /// delivery is untouched: `pop_message` still yields every message, in order.
 /// The cap is observability-only; it must never cost a message.
+///
+/// Since ADR-0159 (issue #942) a default connection emits no observational
+/// event at all (`observational_event_retention.rs` pins that); this test opts
+/// in to keep pinning the cap as the backstop for a caller that does.
 #[test]
 fn listener_drain_caps_observational_events_without_losing_messages() {
     /// Messages delivered beyond the cap — every one of them must be dropped
@@ -312,7 +317,12 @@ fn listener_drain_caps_observational_events_without_losing_messages() {
     let total = magnetar_proto::conn::EVENT_QUEUE_OBSERVATIONAL_CAP + EXCESS;
 
     let t0 = Instant::now();
-    let shared = ConnectionShared::new(ConnectionConfig::default());
+    let shared = ConnectionShared::new(ConnectionConfig {
+        // ADR-0159: observational events are opt-in; this test pins the cap
+        // that still bounds an opted-in connection.
+        emit_observational_events: true,
+        ..ConnectionConfig::default()
+    });
     let handle = open_consumer(
         &shared,
         "persistent://public/default/listener-observational-cap",

@@ -58,6 +58,7 @@ Status tags: ⚡ ready to dispatch · 🔗 blocked on external dep · ⏳ blocke
 **Gap.** `ConsumerState::deliver`'s batched branch increments its own `delivered` counter after every `classify_and_queue` call, including for a member the dead-letter branch routed to `dead_letter_pending` rather than to the queue.
 The branch then returns `DeliverOutcome::Delivered { count: delivered }`, so `count` over-reports by the number of dead-lettered members.
 `conn.rs`'s `Message` arm reads `count` as "the number of newly delivered tail entries" and clones `queue[queue_len - count ..]` to emit one `ConnectionEvent::Message` per entry, so an over-reported count makes it re-emit observational events for OLDER queued entries it already announced.
+Since [ADR-0159](../specs/adr/0159-emit-observational-events-only-on-opt-in.md) those events are emitted only on a connection that sets `ConnectionConfig::emit_observational_events`, so the gap is confined to callers that opt in.
 
 **Why it stays open.** It is adjacent to [ADR-0107](../specs/adr/0107-refund-the-flow-permit-of-a-dead-lettered-dispatch-unit.md) and read-verified, but it changes event emission rather than flow accounting, so it wants its own test layers and its own line in the compatibility story — an application counting `ConnectionEvent::Message` sees a behaviour change.
 The permit ledger is unaffected either way: `record_dispatch_unit` and the dead-letter refund are per-member and do not read `delivered`.
@@ -235,6 +236,18 @@ Folding the walks into one loop that classifies each request once would remove t
 
 **Why they stay open.** Neither wedges a consumer, and the first needs a seek issued while a re-attach is pending, which the seek paths mostly prevent.
 Closing them is a one-line guard each (`pending_seek` in the retry inner, an early return after the keepalive escalation) plus a test that is seen red first, which is a change of its own under ADR-0024.
+
+## 38. A held message pins its read block, and `TxnResponse` events are never drained
+
+**Gap.** Two retention residuals that [ADR-0159](../specs/adr/0159-emit-observational-events-only-on-opt-in.md) (issue #942) left in place.
+
+- **Read-block pinning.** Both drivers read into one 64 KiB `BytesMut` and split every read off it with `read_buf.split()`, which leaves `read_buf` holding the unused tail of the same block, not a fresh allocation.
+  A decoded frame, and so a delivered message's payload `Bytes`, is a zero-copy slice of that block (or, when a frame spans two reads, of the proto's reallocated `inbound`), and a block is freed only when every slice cut from it is gone.
+  ADR-0159 removed the connection's own clones of every message; a message the application keeps alive still pins its whole block, so how much memory a held message costs depends on how the socket reads lined up.
+- **`TxnResponse`.** Every transaction response arm pushes a `ConnectionEvent::TxnResponse` with a bare `push_back`, past the observational cap, and nothing in the workspace drains it ([ADR-0138](../specs/adr/0138-forget-abandoned-transaction-requests-and-reclaim-unfinishable-coordinator-entries.md) records it), so a transactional client accumulates one small event per coordinator round-trip until the next reset.
+
+**Why it stays open.** The read-block trade-off needs a measurement before a change: copying small payloads out (`Bytes::copy_from_slice` below a threshold) costs a memcpy per message, and a fresh 64 KiB block per read would cost a sparse consumer more memory, not less.
+`TxnResponse` is a change to the transaction path with its own ADR-0024 layers; it is likely the same opt-in as ADR-0159, or a drain in the driver allow-list.
 
 ## Notes on this file
 

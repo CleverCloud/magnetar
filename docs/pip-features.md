@@ -288,7 +288,8 @@ The new field on `OutgoingMessage` defaults to `None` so callers that don't use 
 
 #### Consumer — shadow-side classification
 
-A shadow-attached `Consumer` emits a distinct event variant on every shadow-presented message so callers can observe the source-topic context without an out-of-band lookup:
+A shadow-attached `Consumer` emits a distinct event variant on every shadow-presented message so callers can observe the source-topic context without an out-of-band lookup.
+Like `ConnectionEvent::Message`, the variant is observational: the connection queues it only when `ConnectionConfig::emit_observational_events` is set, which no runtime engine does by default ([ADR-0159](../specs/adr/0159-emit-observational-events-only-on-opt-in.md)).
 
 ```rust
 use magnetar_proto::ConnectionEvent;

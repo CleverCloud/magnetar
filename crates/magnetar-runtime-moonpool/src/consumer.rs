@@ -373,6 +373,11 @@ impl<P: Providers> Consumer<P> {
     /// instead of the regular
     /// [`magnetar_proto::ConnectionEvent::Message`] when the inbound entry
     /// carries [`magnetar_proto::pb::MessageMetadata::replicated_from`].
+    ///
+    /// The event is observational: the connection queues it only when its
+    /// `ConnectionConfig::emit_observational_events` is set (ADR-0159), which
+    /// neither engine does by default. Delivery through `receive()` is the same
+    /// either way.
     pub fn set_shadow_source(&self, source_topic: impl Into<String>) {
         // ADR-0038: per-slot write via the direct Arc, no global lock.
         let source = source_topic.into();

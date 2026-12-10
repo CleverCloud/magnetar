@@ -238,8 +238,11 @@ pub struct Connection {
     /// Event queue.
     events: VecDeque<ConnectionEvent>,
     /// Observational events dropped because the total queue reached
-    /// [`EVENT_QUEUE_OBSERVATIONAL_CAP`]. Their delivery or operation results
-    /// use separate state; driver-facing events bypass the cap.
+    /// [`EVENT_QUEUE_OBSERVATIONAL_CAP`] while
+    /// [`ConnectionConfig::emit_observational_events`] was enabled. Their
+    /// delivery or operation results use separate state; driver-facing events
+    /// bypass the cap. Events never emitted because the knob is off are not
+    /// counted.
     dropped_observational_events: u64,
     /// Exact failed generations for built-in runtime retry legs.
     driver_retries: VecDeque<crate::DriverRetry>,
@@ -540,12 +543,21 @@ struct AbandonedProducerOpen {
     next_epoch: u64,
 }
 
-/// Cap on observational events queued in `Connection::events`. The queue
-/// holds message, send, ack, terminal lookup and partition metadata events
-/// that production drivers do not drain. Delivery and request completion use
-/// separate state and are settled before the event is queued. Driver-facing
-/// events, including lookup redirects, bypass the cap. The total queue length
-/// is used as the bound when deciding whether to drop an observational event.
+/// Cap on observational events queued in `Connection::events`.
+///
+/// Observational events are the message, send, ack, terminal lookup and
+/// partition metadata events that no runtime engine drains. Since
+/// [ADR-0159](https://github.com/CleverCloud/magnetar/blob/main/specs/adr/0159-emit-observational-events-only-on-opt-in.md)
+/// they are queued only when
+/// [`ConnectionConfig::emit_observational_events`] is set (default off), so a
+/// production connection never queues one and this cap never applies to it.
+/// For a caller that opts in, the cap is a backstop against a caller that does
+/// not drain: past it, new observational events are dropped and counted in
+/// [`Connection::dropped_observational_events`]. Delivery and request
+/// completion use separate state and are settled before the event is queued.
+/// Driver-facing events, including lookup redirects, bypass the cap. The total
+/// queue length is used as the bound when deciding whether to drop an
+/// observational event.
 pub const EVENT_QUEUE_OBSERVATIONAL_CAP: usize = 4096;
 
 /// Error code surfaced when a publish exceeds its configured `send_timeout`.
@@ -5195,10 +5207,14 @@ impl Connection {
         crate::Transmit::Contiguous(&self.pending_vectored_drain.insert(out)[..])
     }
 
-    /// Queue an observational event, or count it as dropped when the total
-    /// queue has reached [`EVENT_QUEUE_OBSERVATIONAL_CAP`]. Delivery and
-    /// operation outcomes are settled separately. Driver-facing events must
-    /// keep going through `self.events.push_back` directly, including redirects.
+    /// Queue an observational event when
+    /// [`ConnectionConfig::emit_observational_events`] is set, or count it as
+    /// dropped when the total queue has reached
+    /// [`EVENT_QUEUE_OBSERVATIONAL_CAP`]. With the knob off (the default) the
+    /// event is discarded uncounted: nothing drains it (ADR-0159, issue #942).
+    /// Delivery and operation outcomes are settled separately. Driver-facing
+    /// events must keep going through `self.events.push_back` directly,
+    /// including redirects.
     fn push_observational_event(&mut self, event: ConnectionEvent) {
         debug_assert!(matches!(
             event,
@@ -5213,6 +5229,9 @@ impl Connection {
                     ..
                 }
         ));
+        if !self.config.emit_observational_events {
+            return;
+        }
         // O(1) proxy: compare the TOTAL queue length against the cap rather
         // than counting observational entries. Non-observational events are
         // rare lifecycle signals, so past the cap the queue is observational
@@ -5230,6 +5249,11 @@ impl Connection {
     /// [`EVENT_QUEUE_OBSERVATIONAL_CAP`] bound since the connection was
     /// created. A nonzero value means observational events are being emitted
     /// faster than they are drained.
+    ///
+    /// Only an opted-in connection
+    /// ([`ConnectionConfig::emit_observational_events`]) can drop one: with the
+    /// knob off (the default) observational events are never emitted, so they
+    /// are never counted here and this stays `0` (ADR-0159).
     #[must_use]
     pub fn dropped_observational_events(&self) -> u64 {
         self.dropped_observational_events
@@ -5237,8 +5261,10 @@ impl Connection {
 
     /// Pull the next [`ConnectionEvent`], if any.
     /// Message, send, ACK, terminal lookup and partition-metadata events are
-    /// lossy at [`EVENT_QUEUE_OBSERVATIONAL_CAP`]; their delivery or operation
-    /// outcome is settled separately before an event is dropped.
+    /// queued only when [`ConnectionConfig::emit_observational_events`] is set
+    /// (ADR-0159), and even then are lossy at
+    /// [`EVENT_QUEUE_OBSERVATIONAL_CAP`]; their delivery or operation outcome
+    /// is settled separately, whether or not an event is queued.
     pub fn poll_event(&mut self) -> Option<ConnectionEvent> {
         let event = self.events.pop_front()?;
         self.remove_driver_retry_for_event(&event);
@@ -8081,12 +8107,18 @@ impl Connection {
         body: Bytes,
         now: Instant,
     ) {
+        // ADR-0159 / issue #942: with observational events off (the default) skip the per-message
+        // clones entirely, so no `IncomingMessage` — and no read allocation it slices — outlives
+        // its `pop_message`.
+        let emit_observational = self.config.emit_observational_events;
         let (staged_events, flow_command): (Vec<ConnectionEvent>, Option<pb::CommandFlow>) =
             if let Some(slot) = self.consumers.get(&handle) {
                 let mut consumer = slot.state.lock();
                 let outcome = consumer.deliver(msg, metadata, broker_entry_metadata, body, now);
                 let mut events = Vec::new();
-                if let Ok(crate::consumer::DeliverOutcome::Delivered { count }) = outcome {
+                if let Ok(crate::consumer::DeliverOutcome::Delivered { count }) = outcome
+                    && emit_observational
+                {
                     // Emit one observational event per newly delivered payload by
                     // *cloning* the tail of the queue — the runtime drains the actual
                     // payloads via `Connection::pop_message`, so the queue must remain
@@ -12376,7 +12408,11 @@ mod conn_state_tests {
     #[test]
     fn partitioned_metadata_response_surfaces_partition_count() {
         let mut conn = Connection::new(
-            ConnectionConfig::default(),
+            ConnectionConfig {
+                // ADR-0159: this test observes the observational events, so it opts in.
+                emit_observational_events: true,
+                ..ConnectionConfig::default()
+            },
             std::sync::Arc::new(std::time::SystemTime::now),
         );
         conn.begin_handshake().expect("handshake");
@@ -12499,7 +12535,11 @@ mod conn_state_tests {
     #[test]
     fn get_partitioned_topic_metadata_fast_path_on_partition_suffix() {
         let mut conn = Connection::new(
-            ConnectionConfig::default(),
+            ConnectionConfig {
+                // ADR-0159: this test observes the observational events, so it opts in.
+                emit_observational_events: true,
+                ..ConnectionConfig::default()
+            },
             std::sync::Arc::new(std::time::SystemTime::now),
         );
         conn.begin_handshake().expect("handshake");
@@ -21982,7 +22022,11 @@ mod conn_state_tests {
     #[test]
     fn ack_response_events_are_capped() {
         let mut conn = Connection::new(
-            ConnectionConfig::default(),
+            ConnectionConfig {
+                // ADR-0159: this test observes the observational events, so it opts in.
+                emit_observational_events: true,
+                ..ConnectionConfig::default()
+            },
             std::sync::Arc::new(std::time::SystemTime::now),
         );
         let response = pb::BaseCommand {
@@ -22061,6 +22105,8 @@ mod conn_state_tests {
         // pop_message must still return every message (the cap concerns
         // observability only, never delivery).
         let (mut conn, handle) = handshake_subscribe(None);
+        // ADR-0159: this test observes the observational events, so it opts in.
+        conn.config.emit_observational_events = true;
         let _ = drain_command_subscribe(&mut conn);
         let _ = conn.initial_flow(handle, Instant::now());
         let _ = conn.poll_transmit();
@@ -22094,11 +22140,172 @@ mod conn_state_tests {
         );
     }
 
+    /// Issue #942 / ADR-0159: with the default config a connection queues no observational
+    /// event at all. Under the #415 cap the first `EVENT_QUEUE_OBSERVATIONAL_CAP` of them stayed
+    /// queued until the next reconnect, each `Message` pinning its payload and the read
+    /// allocation it slices. Every outcome must still be settled through its own state, and the
+    /// driver-facing lookup redirect must still be queued.
+    #[test]
+    fn observational_events_are_off_by_default_and_nothing_is_retained() {
+        assert!(
+            !ConnectionConfig::default().emit_observational_events,
+            "observational events are opt-in"
+        );
+        let (mut conn, handle) = handshake_subscribe(None);
+        let _ = drain_command_subscribe(&mut conn);
+        let _ = conn.initial_flow(handle, Instant::now());
+        let _ = conn.poll_transmit();
+
+        // Past the cap, so the pre-fix queue would have pinned the cap's worth and dropped the
+        // rest.
+        let total = EVENT_QUEUE_OBSERVATIONAL_CAP + 100;
+        for i in 0..total {
+            let frame = message_frame(handle.0, &regular_metadata(), format!("m-{i}").as_bytes());
+            conn.handle_bytes(Instant::now(), &frame)
+                .expect("handle regular message");
+        }
+
+        // A producer receipt.
+        let create_rid = conn.peek_next_request_id_for_test();
+        let producer = conn.create_producer(CreateProducerRequest {
+            topic: "persistent://public/default/no-observation".to_owned(),
+            ..Default::default()
+        });
+        let _ = drain_outbound_commands(&mut conn);
+        ack_producer_success(&mut conn, create_rid);
+        let seq = conn
+            .send(
+                producer,
+                crate::producer::OutgoingMessage {
+                    payload: bytes::Bytes::from_static(b"receipted"),
+                    metadata: pb::MessageMetadata::default(),
+                    uncompressed_size: 9,
+                    num_messages: 1,
+                    txn_id: None,
+                    source_message_id: None,
+                },
+                0,
+                Instant::now(),
+            )
+            .expect("queue send");
+        let _ = drain_outbound_commands(&mut conn);
+        conn.handle_bytes(Instant::now(), &send_receipt_bytes(producer, seq))
+            .expect("receipt");
+        assert!(
+            matches!(
+                conn.take_outcome(PendingOpKey::Send(producer, seq)),
+                Some(OpOutcome::SendReceipt { .. })
+            ),
+            "the receipt still settles the send"
+        );
+
+        // An ACK response with no waiter.
+        let ack_response = pb::BaseCommand {
+            r#type: pb::base_command::Type::AckResponse as i32,
+            ack_response: Some(pb::CommandAckResponse {
+                consumer_id: handle.0,
+                request_id: None,
+                error: None,
+                message: None,
+                txnid_least_bits: None,
+                txnid_most_bits: None,
+            }),
+            ..Default::default()
+        };
+        let mut buf = bytes::BytesMut::new();
+        encode_command(&mut buf, &ack_response).expect("encode ack response");
+        conn.handle_bytes(Instant::now(), &buf)
+            .expect("ack response");
+
+        // Partition metadata (fast path) and a terminal lookup still settle their outcomes.
+        let metadata =
+            conn.get_partitioned_topic_metadata("persistent://public/default/a-partition-0");
+        assert!(matches!(
+            conn.take_outcome(PendingOpKey::Request(metadata)),
+            Some(OpOutcome::PartitionedMetadata { partitions: 0, .. })
+        ));
+        let lookup_response = |request_id: RequestId, redirect: bool| {
+            let response = if redirect {
+                pb::command_lookup_topic_response::LookupType::Redirect
+            } else {
+                pb::command_lookup_topic_response::LookupType::Connect
+            };
+            let command = pb::BaseCommand {
+                r#type: pb::base_command::Type::LookupResponse as i32,
+                lookup_topic_response: Some(pb::CommandLookupTopicResponse {
+                    broker_service_url: Some("pulsar://broker:6650".to_owned()),
+                    broker_service_url_tls: None,
+                    response: Some(response as i32),
+                    request_id: request_id.0,
+                    authoritative: Some(true),
+                    error: None,
+                    message: None,
+                    proxy_through_service_url: None,
+                }),
+                ..Default::default()
+            };
+            let mut buf = bytes::BytesMut::new();
+            encode_command(&mut buf, &command).expect("encode lookup response");
+            buf
+        };
+        let connect = conn.lookup("persistent://public/default/a", false);
+        conn.handle_bytes(Instant::now(), &lookup_response(connect, false))
+            .expect("connect lookup");
+        assert!(matches!(
+            conn.take_outcome(PendingOpKey::Request(connect)),
+            Some(OpOutcome::LookupResponse {
+                outcome: LookupOutcome::Connect { .. },
+                ..
+            })
+        ));
+        let redirect = conn.lookup("persistent://public/default/b", false);
+        conn.handle_bytes(Instant::now(), &lookup_response(redirect, true))
+            .expect("redirect lookup");
+
+        assert_eq!(
+            conn.dropped_observational_events(),
+            0,
+            "an event that is never emitted is never counted as dropped"
+        );
+        let mut redirects = 0usize;
+        while let Some(event) = conn.poll_event() {
+            match event {
+                ConnectionEvent::LookupResponse {
+                    result: LookupOutcome::Redirected { .. },
+                    ..
+                } => redirects += 1,
+                ConnectionEvent::Message { .. }
+                | ConnectionEvent::MessageReceivedFromShadow { .. }
+                | ConnectionEvent::SendReceipt { .. }
+                | ConnectionEvent::SendError { .. }
+                | ConnectionEvent::AckResponse { .. }
+                | ConnectionEvent::PartitionedMetadataResponse { .. }
+                | ConnectionEvent::LookupResponse { .. } => {
+                    panic!("observational event queued with the knob off: {event:?}")
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(redirects, 1, "a redirect is driver-facing and still queued");
+
+        // Delivery never depended on the events.
+        let mut popped = 0usize;
+        while conn.pop_message(handle, Instant::now()).is_some() {
+            popped += 1;
+        }
+        assert_eq!(
+            popped, total,
+            "pop_message must yield every delivered message"
+        );
+    }
+
     #[test]
     fn consumer_passes_through_non_marker_messages() {
         // Regression guard: regular messages (no marker_type) must still surface as
         // ConnectionEvent::Message.
         let (mut conn, handle) = handshake_subscribe(None);
+        // ADR-0159: this test observes the observational events, so it opts in.
+        conn.config.emit_observational_events = true;
         let _ = drain_command_subscribe(&mut conn);
         let _ = conn.initial_flow(handle, Instant::now());
         // Drain any flow command on the wire.
@@ -22164,6 +22371,8 @@ mod conn_state_tests {
         // The fix returns `count: 1` for the single-append path; the batched
         // path in `deliver` already counts its own loop iterations.
         let (mut conn, handle) = handshake_subscribe(None);
+        // ADR-0159: this test observes the observational events, so it opts in.
+        conn.config.emit_observational_events = true;
         let _ = drain_command_subscribe(&mut conn);
         let _ = conn.initial_flow(handle, Instant::now());
         let _ = conn.poll_transmit();
@@ -25668,6 +25877,8 @@ mod consumer_stall_and_recovery_tests {
     fn a_seek_the_broker_rejects_skips_no_dispatch_and_keeps_the_flow_ledger_whole() {
         let t0 = Instant::now();
         let (mut conn, handle) = shared_consumer(None, t0);
+        // ADR-0159: the replay is checked through the `Message` events, so the test opts in.
+        conn.config.emit_observational_events = true;
         deliver_messages(&mut conn, handle, 0, 3, t0);
         assert_eq!(flow_ledger(&conn, handle), (3, RQ as u32 - 3, 0, RQ as u32));
 

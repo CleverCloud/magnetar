@@ -6,6 +6,11 @@
 //! per acknowledged message for the whole life of the connection — enough to
 //! OOM-kill a gateway every 24-48h on that alone.
 //!
+//! Since ADR-0159 (issue #942) these events are emitted only when
+//! `ConnectionConfig::emit_observational_events` is set, so a production
+//! connection queues none of them. This test opts in and pins the cap that
+//! still bounds an opted-in connection whose caller does not drain.
+//!
 //! The cap must hold WITHOUT costing a single send completion: the outcome
 //! reaches the caller through the operation waker, never through this queue.
 
@@ -88,7 +93,11 @@ fn send_and_fail(conn: &mut Connection, producer: ProducerHandle, t0: Instant) {
 #[test]
 fn producer_receipt_events_are_capped_without_losing_completions() {
     let t0 = Instant::now();
-    let shared = ConnectionShared::new(ConnectionConfig::default());
+    let shared = ConnectionShared::new(ConnectionConfig {
+        // ADR-0159: observational events are opt-in; this test pins the cap backstop.
+        emit_observational_events: true,
+        ..ConnectionConfig::default()
+    });
     let mut conn = shared.inner.lock();
 
     conn.begin_handshake().expect("handshake");

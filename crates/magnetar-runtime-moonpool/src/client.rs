@@ -2576,7 +2576,11 @@ mod tests {
     use crate::{ConnectionShared, MoonpoolEngine, TopicListChange};
 
     fn ordinary_subscription_client_for_test() -> Client<TokioProviders> {
-        let shared = ConnectionShared::new(ConnectionConfig::default());
+        // ADR-0159: these tests check the lookup observer event, so they opt in.
+        let shared = ConnectionShared::new(ConnectionConfig {
+            emit_observational_events: true,
+            ..ConnectionConfig::default()
+        });
         shared
             .inner
             .lock()

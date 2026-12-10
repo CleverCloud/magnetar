@@ -184,6 +184,8 @@ fn established_consumer(receiver_queue_size: usize) -> (Connection, ConsumerHand
     let mut conn = Connection::new(
         ConnectionConfig {
             stats_interval: None,
+            // ADR-0159: some contracts assert on `Message` events, which are opt-in.
+            emit_observational_events: true,
             ..ConnectionConfig::default()
         },
         Arc::new(SystemTime::now),

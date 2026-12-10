@@ -298,6 +298,9 @@ async fn abandoned_send_failures_and_close_match_across_engines() {
     let broker = ScriptedBroker::bind().await.expect("broker");
     let config = ConnectionConfig {
         memory_limit_bytes: 1024,
+        // ADR-0159: the abandoned failure is checked through its `SendError`
+        // event, which is opt-in.
+        emit_observational_events: true,
         ..Default::default()
     };
     let request = |suffix: &str| CreateProducerRequest {

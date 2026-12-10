@@ -180,10 +180,21 @@ fn answer_frame(frame: &magnetar_proto::Frame, out: &mut BytesMut) {
     }
 }
 
+/// ADR-0159: observational events are opt-in. The ACK-response cap test opts
+/// in to keep pinning the cap that still bounds an opted-in connection; a
+/// default connection queues no `AckResponse` at all
+/// (`observational_event_retention.rs`).
+fn observing_config() -> ConnectionConfig {
+    ConnectionConfig {
+        emit_observational_events: true,
+        ..ConnectionConfig::default()
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ack_response_events_are_capped_without_losing_completions() {
     let (url, _) = spawn_recording_broker().await;
-    let client = Client::connect(&url, ConnectionConfig::default())
+    let client = Client::connect(&url, observing_config())
         .await
         .expect("connect");
     let consumer = client

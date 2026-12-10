@@ -445,6 +445,37 @@ pub struct ConnectionConfig {
     /// preserving ADR-0048's guarantee that production binaries never see
     /// synthetic faults; `buggify_off_is_nop.rs` pins that contract.
     pub buggify: crate::Buggify,
+    /// Queue the per-operation *observational* events on
+    /// [`Connection::poll_event`](crate::Connection::poll_event): one
+    /// [`Message`](crate::event::ConnectionEvent::Message) /
+    /// [`MessageReceivedFromShadow`](crate::event::ConnectionEvent::MessageReceivedFromShadow)
+    /// per delivered message, and the
+    /// [`SendReceipt`](crate::event::ConnectionEvent::SendReceipt),
+    /// [`SendError`](crate::event::ConnectionEvent::SendError),
+    /// [`AckResponse`](crate::event::ConnectionEvent::AckResponse),
+    /// [`PartitionedMetadataResponse`](crate::event::ConnectionEvent::PartitionedMetadataResponse)
+    /// and terminal (`Connect` / `Failed`)
+    /// [`LookupResponse`](crate::event::ConnectionEvent::LookupResponse) events.
+    ///
+    /// **Default `false`**
+    /// ([ADR-0159](https://github.com/CleverCloud/magnetar/blob/main/specs/adr/0159-emit-observational-events-only-on-opt-in.md)).
+    /// None of these events carries anything a caller needs: a delivered message is taken
+    /// with [`Connection::pop_message`](crate::Connection::pop_message), and every operation
+    /// outcome is settled through [`Connection::take_outcome`](crate::Connection::take_outcome)
+    /// and its waker before the event would be queued. Neither runtime engine drains them,
+    /// so while they were emitted by default a queued `Message` pinned its payload (and the
+    /// read allocation that payload is a zero-copy slice of) until the next reconnect
+    /// (issue #942).
+    ///
+    /// `true` is for a caller that drives the sans-io [`Connection`](crate::Connection)
+    /// itself and wants to observe these events (tests, tracing harnesses). It must drain
+    /// them with `poll_event` / `poll_event_if`: while enabled, the queue is still bounded by
+    /// [`EVENT_QUEUE_OBSERVATIONAL_CAP`](crate::conn::EVENT_QUEUE_OBSERVATIONAL_CAP), past
+    /// which new observational events are dropped and counted in
+    /// [`Connection::dropped_observational_events`](crate::Connection::dropped_observational_events).
+    /// Driver-facing events (lookup redirects, lifecycle, auth, watchers, …) are queued
+    /// either way.
+    pub emit_observational_events: bool,
 }
 
 /// Policy applied when the configured client-wide publish memory budget is
@@ -516,6 +547,10 @@ impl Default for ConnectionConfig {
             // `consumer_stall_timeout` is `None`.
             consumer_stall_auto_recovery: None,
             buggify: crate::Buggify::disabled(),
+            // Issue #942 / ADR-0159: no runtime engine drains these events, so emitting them
+            // by default only retained message payloads (and their read buffers) until the
+            // next reconnect. A sans-io caller that observes them opts in.
+            emit_observational_events: false,
         }
     }
 }

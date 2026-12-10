@@ -38,7 +38,11 @@ const ACK_TIMEOUT: Duration = Duration::from_secs(10);
 #[test]
 fn ack_timeout_fires_at_virtual_deadline() {
     let t0 = Instant::now();
-    let shared = ConnectionShared::new(ConnectionConfig::default());
+    let shared = ConnectionShared::new(ConnectionConfig {
+        // ADR-0159: delivery is checked through the `Message` event, which is opt-in.
+        emit_observational_events: true,
+        ..ConnectionConfig::default()
+    });
 
     // Drive the handshake at virtual t0.
     {

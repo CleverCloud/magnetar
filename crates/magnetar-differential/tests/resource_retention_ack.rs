@@ -217,6 +217,8 @@ async fn rejected_lookup_outcomes_survive_observational_queue_saturation() {
     let broker = ScriptedBroker::bind().await.expect("broker");
     let config = ConnectionConfig {
         max_pending_lookups: 1,
+        // ADR-0159: the saturation needs the observational lookup events queued.
+        emit_observational_events: true,
         ..Default::default()
     };
     let tokio = TokioClient::connect(&broker.pulsar_url(), config.clone())
@@ -346,17 +348,22 @@ macro_rules! chunk_scenario {
 #[tokio::test(flavor = "current_thread")]
 async fn expired_chunk_auto_ack_is_confirmed_without_orphan_outcome() {
     let broker = ScriptedBroker::bind().await.expect("broker");
-    let tokio = TokioClient::connect(&broker.pulsar_url(), ConnectionConfig::default())
+    // ADR-0159: the broker's answer is observed through its `AckResponse` event,
+    // which is opt-in.
+    let config = ConnectionConfig {
+        emit_observational_events: true,
+        ..ConnectionConfig::default()
+    };
+    let tokio = TokioClient::connect(&broker.pulsar_url(), config.clone())
         .await
         .expect("tokio connect");
     chunk_scenario!(tokio, "chunk-tokio");
     let tokio_frames = broker.frame_log_snapshot();
     broker.clear_frame_log();
     let engine = MoonpoolEngine::new(TokioProviders::new());
-    let moonpool =
-        MoonpoolClient::connect_plain(&engine, &broker.host_port(), ConnectionConfig::default())
-            .await
-            .expect("moonpool connect");
+    let moonpool = MoonpoolClient::connect_plain(&engine, &broker.host_port(), config)
+        .await
+        .expect("moonpool connect");
     chunk_scenario!(moonpool, "chunk-moonpool");
     let moonpool_frames = broker.frame_log_snapshot();
     for frames in [&tokio_frames, &moonpool_frames] {

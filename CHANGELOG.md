@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Upgrading
+
+- `ConnectionConfig` gains a public `emit_observational_events: bool` field (default `false`).
+  A `ConnectionConfig` built with a struct literal needs the field or `..Default::default()`.
+- A caller that drives `magnetar-proto`'s `Connection` itself, or reads `Client::shared().inner` of a runtime client, no longer gets `ConnectionEvent::Message`, `MessageReceivedFromShadow`, `SendReceipt`, `SendError`, `AckResponse`, `PartitionedMetadataResponse` or a terminal `LookupResponse` from `poll_event` by default.
+  Set `emit_observational_events: true` to keep them; they stay bounded by `EVENT_QUEUE_OBSERVATIONAL_CAP`.
+  Messages are still taken with `pop_message` / `receive()`, and every operation outcome still resolves its future, either way.
+
+### Fixed
+
+- **A long-lived connection no longer keeps up to 4096 received messages, and the read buffers they slice, alive until it reconnects** ([#942](https://github.com/CleverCloud/magnetar/issues/942), [ADR-0159](specs/adr/0159-emit-observational-events-only-on-opt-in.md)).
+  Every delivered message was cloned into the connection's event queue as an observational `ConnectionEvent::Message`, and every send receipt, ACK response, partition-metadata response and terminal lookup queued an event too, but neither runtime engine ever drains those events.
+  Under the cap #415 added, the first 4096 stayed queued until the next reconnect and every later one was dropped; each queued message pinned its payload and the 64 KiB read block the payload is a zero-copy slice of, so a consumer connection's live heap grew for hours and plateaued at tens of MB.
+  These events are now emitted only when `ConnectionConfig::emit_observational_events` is set, which no engine does, and the per-message clone is skipped entirely when it is off.
+  `dropped_observational_events()` counts only drops at the cap of an opted-in connection, so it stays `0` by default.
+  The tokio driver's comment claiming `read_buf.split()` leaves a fresh allocation is corrected in both drivers; a message the application holds still pins its read block (`docs/follow-ups.md` §38).
+
 ## [2.2.1] - 2026-12-05
 
 ### Changed
