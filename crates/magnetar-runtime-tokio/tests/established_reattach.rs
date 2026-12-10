@@ -62,6 +62,12 @@ struct Script {
     close_producer: Mutex<Option<Option<String>>>,
     /// Close the consumer after its first flow, with this assigned URL.
     close_consumer: Mutex<Option<Option<String>>>,
+    /// Answer the first `CommandProducer` with a `CommandCloseProducer` instead of
+    /// `ProducerSuccess`, while that open is still in flight.
+    close_first_open: AtomicBool,
+    /// Answer the first `CommandSubscribe` with a `CommandCloseConsumer` carrying this assigned
+    /// URL instead of `CommandSuccess`, while that subscribe is still in flight.
+    close_first_subscribe: Mutex<Option<String>>,
     /// `epoch` of every `CommandProducer`, in wire order.
     producer_opens: Mutex<Vec<Option<u64>>>,
     /// Session clock reading at every re-attach `CommandProducer`.
@@ -284,6 +290,22 @@ fn answer(
             if reattach {
                 script.reattach_times.lock().push(now);
             }
+            if !reattach && script.close_first_open.swap(false, Ordering::SeqCst) {
+                emit(
+                    out,
+                    &pb::BaseCommand {
+                        r#type: pb::base_command::Type::CloseProducer as i32,
+                        close_producer: Some(pb::CommandCloseProducer {
+                            producer_id: p.producer_id,
+                            request_id: 0,
+                            assigned_broker_service_url: None,
+                            assigned_broker_service_url_tls: None,
+                        }),
+                        ..Default::default()
+                    },
+                );
+                return;
+            }
             let reject = if !reattach {
                 None
             } else if script.hold_producer.load(Ordering::SeqCst) {
@@ -360,6 +382,25 @@ fn answer(
                 for late in script.late_replies.lock().drain(..) {
                     emit_success(out, late);
                 }
+            }
+            let close = (!resubscribe)
+                .then(|| script.close_first_subscribe.lock().take())
+                .flatten();
+            if let Some(url) = close {
+                emit(
+                    out,
+                    &pb::BaseCommand {
+                        r#type: pb::base_command::Type::CloseConsumer as i32,
+                        close_consumer: Some(pb::CommandCloseConsumer {
+                            consumer_id: sub.consumer_id,
+                            request_id: 0,
+                            assigned_broker_service_url: Some(url),
+                            assigned_broker_service_url_tls: None,
+                        }),
+                        ..Default::default()
+                    },
+                );
+                return;
             }
             let unanswered = if resubscribe {
                 &script.unanswered_resubscribes
@@ -467,6 +508,55 @@ fn log_every_event() {
         .with_max_level(tracing_subscriber::filter::LevelFilter::TRACE)
         .with_writer(std::io::sink)
         .try_init();
+}
+
+/// In-memory sink of [`capture_warnings`].
+#[derive(Clone, Default)]
+struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for CaptureWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureWriter {
+    type Writer = CaptureWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Record every WARN the test thread emits into `captured` until the guard drops. The test body,
+/// and with it the open or subscribe whose waiter warns, is polled on that thread, so a
+/// thread-scoped subscriber sees the warning while the binary-wide one of [`log_every_event`]
+/// keeps every other thread's events.
+fn capture_warnings(captured: &CaptureWriter) -> tracing::subscriber::DefaultGuard {
+    tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+            .with_ansi(false)
+            .with_writer(captured.clone())
+            .finish(),
+    )
+}
+
+/// Require a captured line holding `message` that also names every one of `fields`.
+fn assert_warned(captured: &CaptureWriter, message: &str, fields: &[&str]) {
+    let output = String::from_utf8_lossy(&captured.0.lock()).into_owned();
+    let line = output
+        .lines()
+        .find(|line| line.contains(message))
+        .unwrap_or_else(|| panic!("no warning {message:?} was captured"));
+    for field in fields {
+        assert!(line.contains(field), "the warning names {field:?}: {line}");
+    }
 }
 
 /// Bind the scripted broker; returns its `pulsar://` URL.
@@ -912,6 +1002,96 @@ async fn close_consumer_with_assigned_url_resubscribes_established_consumer() {
         .expect("message after the in-place re-subscribe");
     assert_eq!(&message.payload[..], b"after-recovery");
     assert_eq!(script.subscribes.load(Ordering::SeqCst), 2);
+    client.close().await;
+}
+
+/// The boundary of the in-place re-attach: a `CommandCloseProducer` that lands while the
+/// producer's FIRST open is still in flight is not re-attached, because the producer never
+/// attached. The open's own waiter reads the close, warns with the producer's topic, and fails
+/// the open with `ClientError::Closed`; nothing is retried, the connection stays up, and the
+/// next open on the same client succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_producer_during_first_open_fails_the_open() {
+    let captured = CaptureWriter::default();
+    let warnings = capture_warnings(&captured);
+    let script = script_with(|s| s.close_first_open.store(true, Ordering::SeqCst));
+    let client = connect(&script, None).await;
+    let topic = "persistent://public/default/close-during-open-tokio";
+    let result = tokio::time::timeout(
+        HANG_GUARD,
+        client.open_producer(CreateProducerRequest {
+            topic: topic.to_owned(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect("the closed open did not hang");
+    drop(warnings);
+    match result {
+        Err(ClientError::Closed) => {}
+        other => panic!("expected ClientError::Closed, got {:?}", other.err()),
+    }
+    assert_warned(
+        &captured,
+        "broker closed producer while waiting for ProducerReady",
+        &[topic],
+    );
+    assert_eq!(
+        script.producer_opens.lock().len(),
+        1,
+        "the closed open is not retried"
+    );
+    let producer = open(&client, topic, None).await;
+    assert_eq!(producer.state(), HandleState::Ready);
+    assert_eq!(script.producer_opens.lock().len(), 2);
+    assert_eq!(script.accepts.load(Ordering::SeqCst), 1, "no reconnect");
+    client.close().await;
+}
+
+/// The consumer side of that boundary: a `CommandCloseConsumer` with a PIP-307 assigned URL
+/// that lands while the consumer's FIRST subscribe is in flight is not re-subscribed in place,
+/// because only an established consumer is. The subscribe's own waiter reads the close, warns
+/// with the topic and subscription, and fails the subscribe with `ClientError::Closed`; nothing
+/// is retried, the connection stays up, and the next subscribe on the same client succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_consumer_with_assigned_url_during_first_subscribe_fails_the_subscribe() {
+    let captured = CaptureWriter::default();
+    let warnings = capture_warnings(&captured);
+    let script = script_with(|s| {
+        *s.close_first_subscribe.lock() = Some(ASSIGNED_URL.to_owned());
+    });
+    let client = connect(&script, None).await;
+    let topic = "persistent://public/default/close-during-subscribe-tokio";
+    let result = tokio::time::timeout(
+        HANG_GUARD,
+        client.subscribe(SubscribeRequest {
+            topic: topic.to_owned(),
+            subscription: "established-reattach".to_owned(),
+            sub_type: pb::command_subscribe::SubType::Exclusive,
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect("the closed subscribe did not hang");
+    drop(warnings);
+    match result {
+        Err(ClientError::Closed) => {}
+        other => panic!("expected ClientError::Closed, got {:?}", other.err()),
+    }
+    assert_warned(
+        &captured,
+        "broker closed consumer while waiting for SubscribeAcked",
+        &[topic, "established-reattach"],
+    );
+    assert_eq!(
+        script.subscribes.load(Ordering::SeqCst),
+        1,
+        "the closed subscribe is not retried"
+    );
+    let consumer = subscribe(&client, topic).await;
+    assert_eq!(consumer.state(), HandleState::Ready);
+    assert_eq!(script.subscribes.load(Ordering::SeqCst), 2);
+    assert_eq!(script.accepts.load(Ordering::SeqCst), 1, "no reconnect");
     client.close().await;
 }
 
