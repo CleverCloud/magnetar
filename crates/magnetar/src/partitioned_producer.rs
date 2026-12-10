@@ -319,14 +319,19 @@ impl<P: crate::ProducerApi> PartitionedProducer<P> {
     /// # Errors
     /// - [`PulsarError::Terminated`] when the broker terminally failed the chosen partition's
     ///   producer (issue #935).
-    /// - [`PulsarError::Other`] (stringified from the runtime's `ProducerApi::Error`) on any other
-    ///   wire failure.
+    /// - The runtime's error, kept typed (issue #945, ADR-0162): a broker rejection carries the
+    ///   broker's code, read with [`PulsarError::server_error_code`] on either engine (it is
+    ///   [`PulsarError::Client`] wrapping `ClientError::SendRejected` on the tokio engine and
+    ///   [`PulsarError::Broker`] on the moonpool engine); any other tokio failure is
+    ///   [`PulsarError::Client`].
+    /// - [`PulsarError::Other`] (stringified) for any other failure of the moonpool engine or of a
+    ///   custom engine.
     pub async fn send(&self, msg: OutgoingMessage) -> Result<MessageId, PulsarError> {
         let idx = self.pick_partition(&msg);
         let producer = &self.partitions[idx];
         crate::ProducerApi::send(producer, msg)
             .await
-            .map_err(|err| crate::engine::producer_send_error(producer, &err))
+            .map_err(|err| crate::engine::producer_error(producer, err, "send"))
     }
 
     /// `true` once any partition's producer can never send again (issue #935): the broker
@@ -487,17 +492,15 @@ impl<P: crate::ProducerApi> PartitionedProducer<P> {
     /// Close every child producer. Returns the first error encountered.
     ///
     /// # Errors
-    /// - [`PulsarError::Other`] (stringified) on the first child failure.
+    /// The first child failure, kept typed as [`Self::send`] describes (issue #945,
+    /// ADR-0162): a broker refusal of the close carries the broker's code.
     pub async fn close(self) -> Result<(), PulsarError> {
-        let mut first_err: Result<(), PulsarError> = Ok(());
+        let mut first_err = None;
         for p in self.partitions {
-            if let Err(e) = crate::ProducerApi::close_owned(p).await
-                && first_err.is_ok()
-            {
-                first_err = Err(PulsarError::Other(format!("close: {e}")));
-            }
+            let result = crate::ProducerApi::close_owned(p).await;
+            keep_first_error(&mut first_err, result, "close");
         }
-        first_err
+        first_err.map_or(Ok(()), Err)
     }
 
     /// Flush every child producer in parallel. Mirrors Java
@@ -505,17 +508,16 @@ impl<P: crate::ProducerApi> PartitionedProducer<P> {
     /// drains. Returns the first error encountered.
     ///
     /// # Errors
-    /// - [`PulsarError::Other`] (stringified) on the first child failure.
+    /// The first child failure, kept typed as [`Self::send`] describes (issue #945,
+    /// ADR-0162). The built-in engines' flush does not fail; a custom engine's error is
+    /// stringified unless it is a built-in engine's error type.
     pub async fn flush(&self) -> Result<(), PulsarError> {
-        let mut first_err: Result<(), PulsarError> = Ok(());
+        let mut first_err = None;
         for p in &self.partitions {
-            if let Err(e) = crate::ProducerApi::flush(p).await
-                && first_err.is_ok()
-            {
-                first_err = Err(PulsarError::Other(format!("flush: {e}")));
-            }
+            let result = crate::ProducerApi::flush(p).await;
+            keep_first_error(&mut first_err, result, "flush");
         }
-        first_err
+        first_err.map_or(Ok(()), Err)
     }
 
     /// `true` while every child producer reports the underlying connection is up. Mirrors
@@ -905,8 +907,11 @@ impl<'a, E: Engine> PartitionedProducerBuilder<'a, E> {
     ///
     /// - [`PulsarError::Other`] if an encryptor was configured via [`Self::encryption`] — call
     ///   `create_with_encryption()` instead.
-    /// - [`PulsarError::Other`] (stringified) on the broker metadata lookup or on a per-partition
-    ///   producer open failure.
+    /// - A failed broker metadata lookup or per-partition producer open, kept typed (issue #945,
+    ///   ADR-0162): a broker refusal carries the broker's code, read with
+    ///   [`PulsarError::server_error_code`] on either engine, so a transient refusal
+    ///   (`ServiceNotReady`) can be told from a permanent one (`TopicNotFound`). See
+    ///   [`PulsarClient::partitions_for_topic`] for the per-engine shapes.
     pub async fn create(
         self,
     ) -> Result<
@@ -991,7 +996,7 @@ where
         deadline,
     )
     .await
-    .map_err(|err| PulsarError::Other(format!("partitioned_topic_metadata: {err}")))?;
+    .map_err(|err| PulsarError::from_engine_error_in(err, "partitioned_topic_metadata"))?;
 
     let partition_topics: Vec<String> = if partitions_count == 0 {
         vec![base_topic.clone()]
@@ -1015,7 +1020,7 @@ where
                 for p in child_producers {
                     let _ = crate::ProducerApi::close_owned(p).await;
                 }
-                return Err(PulsarError::Other(format!("open_producer: {e}")));
+                return Err(PulsarError::from_engine_error_in(e, "open_producer"));
             }
         }
     }
@@ -1043,6 +1048,19 @@ where
         cursor: AtomicU64::new(0),
         auto_update,
     })
+}
+
+/// Record the first failed child `result` of a fan-out `context` call (`"close"`, `"flush"`)
+/// into `first`, lifted through [`PulsarError::from_engine_error`] (issue #945, ADR-0162).
+fn keep_first_error<Err>(first: &mut Option<PulsarError>, result: Result<(), Err>, context: &str)
+where
+    Err: std::error::Error + Send + Sync + 'static,
+{
+    if let Err(err) = result
+        && first.is_none()
+    {
+        *first = Some(PulsarError::from_engine_error_in(err, context));
+    }
 }
 
 /// Tokio-engine-specific `PartitionedProducerBuilder` methods that need
@@ -1375,6 +1393,41 @@ mod tests {
             chosen.contains(&affinity),
             "recovered child rejoins the rotation"
         );
+    }
+
+    /// Issue #945 (ADR-0162): a fan-out `close` / `flush` keeps the first child failure, typed
+    /// when it is a built-in engine's error and stringified with its context otherwise.
+    #[test]
+    fn fan_out_keeps_the_first_child_error_typed() {
+        let mut first = None;
+        keep_first_error::<std::io::Error>(&mut first, Ok(()), "flush");
+        assert!(first.is_none(), "a success records nothing");
+        keep_first_error(
+            &mut first,
+            Err(std::io::Error::other("custom engine refused")),
+            "flush",
+        );
+        keep_first_error(&mut first, Err(std::io::Error::other("second")), "flush");
+        assert!(
+            matches!(&first, Some(PulsarError::Other(m)) if m == "flush: custom engine refused"),
+            "the first failure wins, stringified with its context: {first:?}"
+        );
+
+        let mut first = None;
+        keep_first_error(
+            &mut first,
+            Err(magnetar_runtime_tokio::ClientError::Broker {
+                code: pb::ServerError::ServiceNotReady as i32,
+                message: "broker is restarting".to_owned(),
+            }),
+            "close",
+        );
+        let first = first.expect("the refusal is recorded");
+        assert!(matches!(
+            first,
+            PulsarError::Client(magnetar_runtime_tokio::ClientError::Broker { .. })
+        ));
+        assert_eq!(first.server_error(), Some(pb::ServerError::ServiceNotReady));
     }
 
     #[test]

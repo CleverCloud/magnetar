@@ -448,6 +448,23 @@ pub(crate) fn producer_send_error<P: ProducerApi>(
     }
 }
 
+/// Map a failed `context` call (`"send"`, `"flush"`) on `producer` to the façade error: the
+/// typed [`crate::PulsarError::Terminated`] when the broker terminally failed the producer
+/// (issue #935), the engine error lifted through
+/// [`crate::PulsarError::from_engine_error`] otherwise, so a broker refusal keeps its code
+/// (issue #945, ADR-0162).
+#[cfg(feature = "tokio")]
+pub(crate) fn producer_error<P: ProducerApi>(
+    producer: &P,
+    err: P::Error,
+    context: &str,
+) -> crate::PulsarError {
+    match producer.terminal_failure() {
+        Some(failure) => crate::PulsarError::Terminated(failure),
+        None => crate::PulsarError::from_engine_error_in(err, context),
+    }
+}
+
 /// The façade error of a wrapper consumer's failed child `receive()` (issue #935): the typed
 /// [`crate::PulsarError::Terminated`] when the broker terminally failed that child, the
 /// caller's `untyped` description otherwise.

@@ -252,7 +252,11 @@ impl<'a, E: crate::Engine> ProducerBuilder<'a, E> {
     /// # Errors
     /// - [`PulsarError::Other`] if an encryptor was configured via [`Self::encryption`] — call
     ///   `create_with_encryption()` instead.
-    /// - [`PulsarError::Other`] (stringified) on broker rejection or wire failure.
+    /// - [`PulsarError::Other`] if the topic is partitioned — use
+    ///   `client.partitioned_producer(topic)` instead (ADR-0051).
+    /// - A failed metadata lookup or producer open, kept typed (issue #945, ADR-0162): a broker
+    ///   refusal carries the broker's code, read with [`PulsarError::server_error_code`] on either
+    ///   engine. See [`crate::PulsarClient::partitions_for_topic`] for the per-engine shapes.
     pub async fn create(
         mut self,
     ) -> Result<<E::ClientState as crate::CreateProducerApi>::Producer, PulsarError>
@@ -292,7 +296,7 @@ impl<'a, E: crate::Engine> ProducerBuilder<'a, E> {
             &mut deadline,
         )
         .await
-        .map_err(|err| PulsarError::Other(format!("partitioned_topic_metadata: {err}")))?;
+        .map_err(|err| PulsarError::from_engine_error_in(err, "partitioned_topic_metadata"))?;
         if partitions > 0 {
             return Err(PulsarError::Other(format!(
                 "topic `{topic}` is partitioned (broker reports {partitions} partitions); \
@@ -307,7 +311,7 @@ impl<'a, E: crate::Engine> ProducerBuilder<'a, E> {
             &mut deadline,
         )
         .await
-        .map_err(|err| PulsarError::Other(format!("open_producer: {err}")))
+        .map_err(|err| PulsarError::from_engine_error_in(err, "open_producer"))
     }
 }
 
@@ -804,7 +808,9 @@ impl<'a, E: crate::Engine> ConsumerBuilder<'a, E> {
     /// # Errors
     /// - [`PulsarError::Other`] if a decryptor was configured via [`Self::encryption`] — call
     ///   `subscribe_with_decryption()` instead.
-    /// - [`PulsarError::Other`] (stringified) on broker rejection or wire failure.
+    /// - A failed subscribe, kept typed (issue #945, ADR-0162): a broker refusal carries the
+    ///   broker's code, read with [`PulsarError::server_error_code`] on either engine. See
+    ///   [`crate::PulsarClient::partitions_for_topic`] for the per-engine shapes.
     pub async fn subscribe(
         self,
     ) -> Result<<E::ClientState as crate::SubscribeApi>::Consumer, PulsarError>
@@ -834,7 +840,7 @@ impl<'a, E: crate::Engine> ConsumerBuilder<'a, E> {
         }
         crate::SubscribeApi::subscribe_with_deadline(&self.client.inner, self.req, deadline)
             .await
-            .map_err(|err| PulsarError::Other(format!("subscribe: {err}")))
+            .map_err(|err| PulsarError::from_engine_error_in(err, "subscribe"))
     }
 
     /// Register a push-delivery callback (Java
