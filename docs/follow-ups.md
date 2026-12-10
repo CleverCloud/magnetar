@@ -20,29 +20,30 @@ See [ADR-0086](../specs/adr/0086-inject-now-into-proto-latency-recording.md) for
 
 Status tags: ⚡ ready to dispatch · 🔗 blocked on external dep · ⏳ blocked on upstream PIP release · 🧠 needs design decision · 🔬 needs reproduction · 🟡 deferred (not load-bearing).
 
-| #   | Item                                                                                                                                                                   | Status                   |
-| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------ |
-| 12  | [PIP-460 remaining GA wire and API gaps](#12-pip-460-remaining-ga-wire-and-api-gaps)                                                                                   | ⚡ ready to dispatch     |
-| 16  | [The batched `deliver` loop counts dead-lettered members as delivered](#16-the-batched-deliver-loop-counts-dead-lettered-members-as-delivered)                         | 🟡 deferred              |
-| 17  | [The PIP-33 marker branch returns before `maybe_flow`](#17-the-pip-33-marker-branch-returns-before-maybe_flow)                                                         | 🟡 deferred              |
-| 18  | [`dead_letter_pending` is unbounded and never auto-drained](#18-dead_letter_pending-is-unbounded-and-never-auto-drained)                                               | 🧠 needs design decision |
-| 19  | [Re-home on PIP-188 `TopicMigrated` without a supervised reconnect](#19-re-home-on-pip-188-topicmigrated-without-a-supervised-reconnect)                               | 🧠 needs design decision |
-| 21  | [Optional partitioned-router readiness skip](#21-optional-partitioned-router-readiness-skip)                                                                           | 🧠 needs design decision |
-| 22  | [Memory reservations of publishes the broker will never answer](#22-memory-reservations-of-publishes-the-broker-will-never-answer)                                     | 🟡 deferred              |
-| 23  | [Dropped send futures leave their outcome behind](#23-dropped-send-futures-leave-their-outcome-behind)                                                                 | ⚡ ready to dispatch     |
-| 24  | [A Reader started inside a batch re-delivers the members before it](#24-a-reader-started-inside-a-batch-re-delivers-the-members-before-it)                             | ⚡ ready to dispatch     |
-| 25  | [`permit_balance` cannot go negative](#25-permit_balance-cannot-go-negative)                                                                                           | 🟡 deferred              |
-| 26  | [`receive_batch` inner pops do not wake the driver](#26-receive_batch-inner-pops-do-not-wake-the-driver)                                                               | ⚡ ready to dispatch     |
-| 27  | [An undecodable batched entry is dropped without an ack](#27-an-undecodable-batched-entry-is-dropped-without-an-ack)                                                   | 🧠 needs design decision |
-| 28  | [Batched + encrypted messages are not Java-compatible](#28-batched--encrypted-messages-are-not-java-compatible)                                                        | 🧠 needs design decision |
-| 29  | [Intermittent high ACK/NACK reconnect test](#29-intermittent-high-ack-nack-reconnect-test)                                                                             | 🔬 needs reproduction    |
-| 31  | [A reconnect does not reconcile what changed while a topic-list watcher was down](#31-a-reconnect-does-not-reconcile-what-changed-while-a-topic-list-watcher-was-down) | 🧠 needs design decision |
-| 32  | [A parked `flush` is not woken by the send-timeout sweep](#32-a-parked-flush-is-not-woken-by-the-send-timeout-sweep)                                                   | ⚡ ready to dispatch     |
-| 33  | [Grouped acks and flow credit while a consumer is detached](#33-grouped-acks-and-flow-credit-while-a-consumer-is-detached)                                             | 🧠 needs design decision |
-| 34  | [A stale registration on the old broker after an open-timeout re-home](#34-a-stale-registration-on-the-old-broker-after-an-open-timeout-re-home)                       | 🔬 needs reproduction    |
-| 35  | [A zero-queue consumer's connection-owned post-seek re-subscribe has no deadline](#35-a-zero-queue-consumers-connection-owned-post-seek-re-subscribe-has-no-deadline)  | 🟡 deferred              |
-| 36  | [The producer open deadline keeps the stale `last_activity` baseline](#36-the-producer-open-deadline-keeps-the-stale-last_activity-baseline)                           | ⚡ ready to dispatch     |
-| 37  | [Two residuals around the consumer retry leg](#37-two-residuals-around-the-consumer-retry-leg)                                                                         | 🔬 needs reproduction    |
+| #   | Item                                                                                                                                                                        | Status                   |
+| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------ |
+| 12  | [PIP-460 remaining GA wire and API gaps](#12-pip-460-remaining-ga-wire-and-api-gaps)                                                                                        | ⚡ ready to dispatch     |
+| 16  | [The batched `deliver` loop counts dead-lettered members as delivered](#16-the-batched-deliver-loop-counts-dead-lettered-members-as-delivered)                              | 🟡 deferred              |
+| 17  | [The PIP-33 marker branch returns before `maybe_flow`](#17-the-pip-33-marker-branch-returns-before-maybe_flow)                                                              | 🟡 deferred              |
+| 18  | [`dead_letter_pending` is unbounded and never auto-drained](#18-dead_letter_pending-is-unbounded-and-never-auto-drained)                                                    | 🧠 needs design decision |
+| 19  | [Re-home on PIP-188 `TopicMigrated` without a supervised reconnect](#19-re-home-on-pip-188-topicmigrated-without-a-supervised-reconnect)                                    | 🧠 needs design decision |
+| 21  | [Optional partitioned-router readiness skip](#21-optional-partitioned-router-readiness-skip)                                                                                | 🧠 needs design decision |
+| 22  | [Memory reservations of publishes the broker will never answer](#22-memory-reservations-of-publishes-the-broker-will-never-answer)                                          | 🟡 deferred              |
+| 23  | [Dropped send futures leave their outcome behind](#23-dropped-send-futures-leave-their-outcome-behind)                                                                      | ⚡ ready to dispatch     |
+| 24  | [A Reader started inside a batch re-delivers the members before it](#24-a-reader-started-inside-a-batch-re-delivers-the-members-before-it)                                  | ⚡ ready to dispatch     |
+| 25  | [`permit_balance` cannot go negative](#25-permit_balance-cannot-go-negative)                                                                                                | 🟡 deferred              |
+| 26  | [`receive_batch` inner pops do not wake the driver](#26-receive_batch-inner-pops-do-not-wake-the-driver)                                                                    | ⚡ ready to dispatch     |
+| 27  | [An undecodable batched entry is dropped without an ack](#27-an-undecodable-batched-entry-is-dropped-without-an-ack)                                                        | 🧠 needs design decision |
+| 28  | [Batched + encrypted messages are not Java-compatible](#28-batched--encrypted-messages-are-not-java-compatible)                                                             | 🧠 needs design decision |
+| 29  | [Intermittent high ACK/NACK reconnect test](#29-intermittent-high-ack-nack-reconnect-test)                                                                                  | 🔬 needs reproduction    |
+| 31  | [A reconnect does not reconcile what changed while a topic-list watcher was down](#31-a-reconnect-does-not-reconcile-what-changed-while-a-topic-list-watcher-was-down)      | 🧠 needs design decision |
+| 32  | [A parked `flush` is not woken by the send-timeout sweep](#32-a-parked-flush-is-not-woken-by-the-send-timeout-sweep)                                                        | ⚡ ready to dispatch     |
+| 33  | [Grouped acks and flow credit while a consumer is detached](#33-grouped-acks-and-flow-credit-while-a-consumer-is-detached)                                                  | 🧠 needs design decision |
+| 34  | [A stale registration on the old broker after an open-timeout re-home](#34-a-stale-registration-on-the-old-broker-after-an-open-timeout-re-home)                            | 🔬 needs reproduction    |
+| 35  | [A zero-queue consumer's connection-owned post-seek re-subscribe has no deadline](#35-a-zero-queue-consumers-connection-owned-post-seek-re-subscribe-has-no-deadline)       | 🟡 deferred              |
+| 36  | [The producer open deadline keeps the stale `last_activity` baseline](#36-the-producer-open-deadline-keeps-the-stale-last_activity-baseline)                                | ⚡ ready to dispatch     |
+| 37  | [Two residuals around the consumer retry leg](#37-two-residuals-around-the-consumer-retry-leg)                                                                              | 🔬 needs reproduction    |
+| 38  | [A held message pins its read block, and some payload-free events are never drained](#38-a-held-message-pins-its-read-block-and-some-payload-free-events-are-never-drained) | 🧠 needs design decision |
 
 ---
 
@@ -237,17 +238,23 @@ Folding the walks into one loop that classifies each request once would remove t
 **Why they stay open.** Neither wedges a consumer, and the first needs a seek issued while a re-attach is pending, which the seek paths mostly prevent.
 Closing them is a one-line guard each (`pending_seek` in the retry inner, an early return after the keepalive escalation) plus a test that is seen red first, which is a change of its own under ADR-0024.
 
-## 38. A held message pins its read block, and `TxnResponse` events are never drained
+## 38. A held message pins its read block, and some payload-free events are never drained
 
 **Gap.** Two retention residuals that [ADR-0159](../specs/adr/0159-emit-observational-events-only-on-opt-in.md) (issue #942) left in place.
 
 - **Read-block pinning.** Both drivers read into one 64 KiB `BytesMut` and split every read off it with `read_buf.split()`, which leaves `read_buf` holding the unused tail of the same block, not a fresh allocation.
   A decoded frame, and so a delivered message's payload `Bytes`, is a zero-copy slice of that block (or, when a frame spans two reads, of the proto's reallocated `inbound`), and a block is freed only when every slice cut from it is gone.
   ADR-0159 removed the connection's own clones of every message; a message the application keeps alive still pins its whole block, so how much memory a held message costs depends on how the socket reads lined up.
-- **`TxnResponse`.** Every transaction response arm pushes a `ConnectionEvent::TxnResponse` with a bare `push_back`, past the observational cap, and nothing in the workspace drains it ([ADR-0138](../specs/adr/0138-forget-abandoned-transaction-requests-and-reclaim-unfinishable-coordinator-entries.md) records it), so a transactional client accumulates one small event per coordinator round-trip until the next reset.
+- **Undrained non-observational events.** Several events are pushed with a bare `self.events.push_back`, outside the observational cap, and nothing in either runtime engine or the façade drains them, so each stays queued until the next reset:
+  - `ConnectionEvent::TxnResponse`: every transaction response arm (`conn.rs` ~4894–4970; [ADR-0138](../specs/adr/0138-forget-abandoned-transaction-requests-and-reclaim-unfinishable-coordinator-entries.md) records it), one per coordinator round-trip.
+  - `ConnectionEvent::GetSchemaResponse` (`conn.rs` ~5031): one per schema fetch, uncapped, and it carries the fetched schema bytes; the caller's future already resolves from the `OpOutcome`.
+  - Lifecycle events emitted when no waiter is parked, chiefly `ProducerReady` (`conn.rs` ~3661) on every [ADR-0157](../specs/adr/0157-reattach-established-handles-until-closed-and-rehome-on-ownership-move.md) in-place re-attach: only the open-wait futures drain it, and a re-attach has none.
+  - The rarer `TopicListSnapshot` (`conn.rs` ~4839, one per topic-list watch start) and `ReachedEndOfTopic` (`conn.rs` ~4664, once per consumer that reaches the end).
+
+  None of them carries a message payload or a read-block slice, so they grow slowly and stayed out of #942's scope.
 
 **Why it stays open.** The read-block trade-off needs a measurement before a change: copying small payloads out (`Bytes::copy_from_slice` below a threshold) costs a memcpy per message, and a fresh 64 KiB block per read would cost a sparse consumer more memory, not less.
-`TxnResponse` is a change to the transaction path with its own ADR-0024 layers; it is likely the same opt-in as ADR-0159, or a drain in the driver allow-list.
+The undrained events each touch a different path (transactions, schema fetch, re-attach, topic-list watch, end-of-topic) with its own ADR-0024 layers; the likely fix is to fold them into the same opt-in as ADR-0159, or to drain them in the driver allow-list.
 
 ## Notes on this file
 

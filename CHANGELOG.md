@@ -6,8 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Upgrading
+### Upgrading from 2.2
 
+- The two changes below alter public API and default behaviour, so the next release should be a minor bump (2.3.0), not a patch: `ConnectionConfig` is not `#[non_exhaustive]`, so the new public field breaks struct-literal construction, and `poll_event` changes its default output.
 - `ConnectionConfig` gains a public `emit_observational_events: bool` field (default `false`).
   A `ConnectionConfig` built with a struct literal needs the field or `..Default::default()`.
 - A caller that drives `magnetar-proto`'s `Connection` itself, or reads `Client::shared().inner` of a runtime client, no longer gets `ConnectionEvent::Message`, `MessageReceivedFromShadow`, `SendReceipt`, `SendError`, `AckResponse`, `PartitionedMetadataResponse` or a terminal `LookupResponse` from `poll_event` by default.
@@ -21,7 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Under the cap #415 added, the first 4096 stayed queued until the next reconnect and every later one was dropped; each queued message pinned its payload and the 64 KiB read block the payload is a zero-copy slice of, so a consumer connection's live heap grew for hours and plateaued at tens of MB.
   These events are now emitted only when `ConnectionConfig::emit_observational_events` is set, which no engine does, and the per-message clone is skipped entirely when it is off.
   `dropped_observational_events()` counts only drops at the cap of an opted-in connection, so it stays `0` by default.
-  The tokio driver's comment claiming `read_buf.split()` leaves a fresh allocation is corrected in both drivers; a message the application holds still pins its read block (`docs/follow-ups.md` §38).
+  The tokio driver's comment claiming `read_buf.split()` leaves a fresh allocation is corrected in the tokio driver; the moonpool driver gains the same explanation. A message the application holds still pins its read block (`docs/follow-ups.md` §38).
 
 ## [2.2.1] - 2026-12-05
 
