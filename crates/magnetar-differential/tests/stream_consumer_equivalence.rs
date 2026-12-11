@@ -825,27 +825,32 @@ fn is_budget_refusal(error: &magnetar::scalable::StreamConsumerError) -> bool {
     )
 }
 
-async fn observe_idle_sibling_at_default_budget<E>(
+/// Segment 1 carries all the traffic and segment 2 none. `receiver_budget`
+/// `None` runs at the facade default, which grows to a FLOW permit for each of
+/// the two segments; an explicit fixed budget holding one permit relies on the
+/// idle-permit reclaim of ADR-0164 instead (issue #946).
+async fn observe_idle_sibling<E>(
     client: &PulsarClient<E>,
     cluster: &M1SocketCluster,
+    receiver_budget: Option<magnetar::proto::ReceiverBudget>,
 ) -> IdleSiblingTrace
 where
     E: Engine,
     E::ClientState: SegmentSubscriberApi,
 {
     const SUBSCRIPTION: &str = "idle-sibling-sub";
-    // No `receiver_budget`: the facade default holds exactly one maximum-frame
-    // FLOW permit for the two assigned segments.
-    let subscribed = client
+    let builder = client
         .scalable_stream_consumer(
             "topic://public/default/scaled",
             Arc::new(BytesSchema::new()),
         )
         .subscription(SUBSCRIPTION)
         .consumer_name("idle-sibling-consumer")
-        .ordering_mode(magnetar::proto::OrderingMode::BrokerManaged)
-        .subscribe()
-        .await;
+        .ordering_mode(magnetar::proto::OrderingMode::BrokerManaged);
+    let subscribed = match receiver_budget {
+        Some(budget) => builder.receiver_budget(budget).subscribe().await,
+        None => builder.subscribe().await,
+    };
     let consumer = match subscribed {
         Ok(consumer) => consumer,
         Err(error) if is_budget_refusal(&error) => return IdleSiblingTrace::Refused,
@@ -853,8 +858,11 @@ where
     };
     assert!(
         consumer.status().receiver_budget_limit()
-            >= magnetar::scalable::DEFAULT_RECEIVER_BUDGET_BYTES,
-        "the scenario must run at the facade default, not below it"
+            >= receiver_budget.map_or(
+                magnetar::scalable::DEFAULT_RECEIVER_BUDGET_BYTES,
+                |budget| { budget.limit() }
+            ),
+        "the scenario must run at the budget it asked for, not below it"
     );
     cluster
         .wait_for("two children attached and FLOW granted", |fake| {
@@ -905,20 +913,33 @@ where
     IdleSiblingTrace::Delivered(delivered)
 }
 
-async fn run_tokio_idle_sibling() -> IdleSiblingTrace {
+async fn run_tokio_idle_sibling(
+    receiver_budget: Option<magnetar::proto::ReceiverBudget>,
+) -> IdleSiblingTrace {
     let cluster = M1SocketCluster::bind().await;
     let client = connect_tokio(&cluster).await;
-    let trace = observe_idle_sibling_at_default_budget(&client, &cluster).await;
+    let trace = observe_idle_sibling(&client, &cluster, receiver_budget).await;
     client.close().await;
     trace
 }
 
-async fn run_moonpool_idle_sibling() -> IdleSiblingTrace {
+async fn run_moonpool_idle_sibling(
+    receiver_budget: Option<magnetar::proto::ReceiverBudget>,
+) -> IdleSiblingTrace {
     let cluster = M1SocketCluster::bind().await;
     let client = connect_moonpool(&cluster).await;
-    let trace = observe_idle_sibling_at_default_budget(&client, &cluster).await;
+    let trace = observe_idle_sibling(&client, &cluster, receiver_budget).await;
     client.close().await;
     trace
+}
+
+/// A fixed 16 MiB budget, which holds exactly one FLOW permit for the two
+/// segments, with the shortest idle-permit reclaim delay so the scenario
+/// stays fast.
+fn fixed_one_permit_budget() -> magnetar::proto::ReceiverBudget {
+    magnetar::proto::ReceiverBudget::bytes(16 * 1024 * 1024)
+        .expect("16 MiB is a valid fixed budget")
+        .with_idle_permit_reclaim(magnetar::proto::MIN_IDLE_PERMIT_RECLAIM)
 }
 
 async fn observe_assignment_and_drain<E>(
@@ -3341,9 +3362,23 @@ async fn aggregate_receiver_budget_is_equivalent() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn default_budget_does_not_strand_a_busy_segment_behind_an_idle_sibling() {
-    let tokio = run_tokio_idle_sibling().await;
-    let moonpool = run_moonpool_idle_sibling().await;
+    let tokio = run_tokio_idle_sibling(None).await;
+    let moonpool = run_moonpool_idle_sibling(None).await;
     assert_eq!(tokio, moonpool, "idle-sibling budget traces diverged");
+}
+
+/// Issue #946, ADR-0164: on a fixed budget that holds one FLOW permit, the
+/// permit the idle segment holds is reclaimed on a timer, so the busy segment
+/// receives everything, and both engines deliver the same trace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fixed_budget_reclaims_the_idle_sibling_permit_equivalently() {
+    let tokio = run_tokio_idle_sibling(Some(fixed_one_permit_budget())).await;
+    let moonpool = run_moonpool_idle_sibling(Some(fixed_one_permit_budget())).await;
+    assert!(
+        matches!(&tokio, IdleSiblingTrace::Delivered(delivered) if delivered.len() == 2),
+        "the busy segment must receive both messages, got {tokio:?}"
+    );
+    assert_eq!(tokio, moonpool, "fixed-budget idle-sibling traces diverged");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

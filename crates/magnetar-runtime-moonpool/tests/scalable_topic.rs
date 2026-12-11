@@ -1120,11 +1120,18 @@ impl Workload for ProviderBroker {
 
 struct ProviderAggregateClient {
     finished: Arc<Mutex<CancellationToken>>,
+    receiver_budget: magnetar_proto::ReceiverBudget,
 }
 
 impl ProviderAggregateClient {
-    fn new(finished: Arc<Mutex<CancellationToken>>) -> Self {
-        Self { finished }
+    fn new(
+        finished: Arc<Mutex<CancellationToken>>,
+        receiver_budget: magnetar_proto::ReceiverBudget,
+    ) -> Self {
+        Self {
+            finished,
+            receiver_budget,
+        }
     }
 }
 
@@ -1171,13 +1178,7 @@ impl Workload for ProviderAggregateClient {
                 return Err(provider_invalid(error.to_string()));
             }
         };
-        // A growing budget, the default of ADR-0141: a fixed 16 MiB holds one
-        // FLOW permit, and under Moonpool 0.9 the two segments open at distinct
-        // simulated instants, so the first keeps the permit and the second
-        // parks in `OpenBlocked(Budget)` forever (the documented residual of
-        // explicit budgets, see `ReceiverBudget::bytes`). ADR-0160 records it.
-        let receiver_budget = magnetar_proto::ReceiverBudget::growing_bytes(16 * 1024 * 1024)
-            .map_err(|error| SimulationError::InvalidState(error.to_string()))?;
+        let receiver_budget = self.receiver_budget;
         let consumer = match time
             .timeout(
                 Duration::from_secs(10),
@@ -1299,26 +1300,61 @@ impl Workload for ProviderAggregateClient {
     }
 }
 
-/// Run the complete Moonpool runtime aggregate over SimProviders controller and
-/// segment sockets. `sweep_seeds` derives every explored schedule from
-/// `MOONPOOL_SEED`, so a reported daily-sweep seed replays the aggregate's task,
-/// network, receive, acknowledgement, and close interleavings.
-#[test]
-fn scalable_aggregate_runs_on_sim_providers_across_seeded_schedules() {
+/// Seeds issue #946 reported: under Moonpool 0.9 they open the two segments at
+/// distinct simulated instants, so a fixed 16 MiB budget (one FLOW permit)
+/// used to hand its only permit back to the first segment and park the second
+/// in `OpenBlocked(Budget)`. They are the default sweep's own seeds; pinning
+/// them keeps them in a sweep started from another `MOONPOOL_SEED`.
+const PROVIDER_FIXED_BUDGET_ISSUE_SEEDS: [u64; 3] = [
+    10_841_892_441_700_724_363,
+    689_003_845_255_762_320,
+    11_998_575_250_522_125_020,
+];
+
+fn run_provider_aggregate(receiver_budget: magnetar_proto::ReceiverBudget, seeds: Vec<u64>) {
     let finished = Arc::new(Mutex::new(CancellationToken::new()));
+    let iterations = seeds.len();
     let report = SimulationBuilder::new()
         .workload(ProviderBroker::new(finished.clone()))
-        .workload(ProviderAggregateClient::new(finished))
+        .workload(ProviderAggregateClient::new(finished, receiver_budget))
         .run_time_budget(PROVIDER_RUN_BUDGET)
-        .set_debug_seeds(sweep_seeds(PROVIDER_SEED_COUNT))
-        .set_iterations(PROVIDER_SEED_COUNT)
+        .set_debug_seeds(seeds)
+        .set_iterations(iterations)
         .run()
         .expect("valid simulation configuration");
     assert_eq!(report.failed_runs, 0, "report: {report:?}");
     assert_eq!(
-        report.successful_runs, PROVIDER_SEED_COUNT,
+        report.successful_runs, iterations,
         "every seeded aggregate schedule must complete: {report:?}"
     );
+}
+
+/// Run the complete Moonpool runtime aggregate over SimProviders controller and
+/// segment sockets. `sweep_seeds` derives every explored schedule from
+/// `MOONPOOL_SEED`, so a reported daily-sweep seed replays the aggregate's task,
+/// network, receive, acknowledgement, and close interleavings.
+///
+/// It runs twice: once on the growing default of ADR-0141, and once on a fixed
+/// 16 MiB budget, which holds exactly one FLOW permit. The client keeps the
+/// first message unacknowledged until the second arrives, so on the fixed
+/// budget the second segment is served only because ADR-0164 lets a segment
+/// still opening take the permit before the one just served (issue #946). The
+/// fixed run adds the seeds the issue reported to the sweep.
+#[test]
+fn scalable_aggregate_runs_on_sim_providers_across_seeded_schedules() {
+    let growing = magnetar_proto::ReceiverBudget::growing_bytes(16 * 1024 * 1024)
+        .expect("16 MiB is a valid growing budget");
+    run_provider_aggregate(growing, sweep_seeds(PROVIDER_SEED_COUNT));
+
+    let fixed = magnetar_proto::ReceiverBudget::bytes(16 * 1024 * 1024)
+        .expect("16 MiB is a valid fixed budget");
+    let mut seeds = sweep_seeds(PROVIDER_SEED_COUNT);
+    for seed in PROVIDER_FIXED_BUDGET_ISSUE_SEEDS {
+        if !seeds.contains(&seed) {
+            seeds.push(seed);
+        }
+    }
+    run_provider_aggregate(fixed, seeds);
 }
 
 /// (c) #11 — the lookup states the caller's `create_if_missing` explicitly,
