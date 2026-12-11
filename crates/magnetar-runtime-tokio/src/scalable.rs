@@ -942,6 +942,7 @@ enum ControlUpdate {
     Wake,
     Dag(Result<ScalableEvent, ClientError>),
     Assignment(Result<magnetar_proto::ConsumerAssignment, ClientError>),
+    IdleFlowCheck,
 }
 
 #[cfg(test)]
@@ -3038,11 +3039,13 @@ impl StreamConsumerInner {
                 hook.reached.notify_one();
                 hook.release.notified().await;
             }
+            let idle_flow_check = self.idle_flow_check_wait();
             let update = tokio::select! {
                 biased;
                 () = &mut notified => ControlUpdate::Wake,
                 result = dag.next() => ControlUpdate::Dag(result),
                 result = controller.next_assignment() => ControlUpdate::Assignment(result),
+                () = idle_flow_check => ControlUpdate::IdleFlowCheck,
             };
             match update {
                 ControlUpdate::Dag(Ok(
@@ -3071,6 +3074,7 @@ impl StreamConsumerInner {
                         Err(error) => self.request_resync(error.to_string()),
                     }
                 }
+                ControlUpdate::IdleFlowCheck => self.reclaim_idle_flow(),
                 ControlUpdate::Wake | ControlUpdate::Dag(Ok(_)) => {}
                 ControlUpdate::Dag(Err(error)) | ControlUpdate::Assignment(Err(error)) => {
                     if route_error_is_recoverable(&error) {
@@ -3084,6 +3088,51 @@ impl StreamConsumerInner {
         }
         controller.close();
         dag.close();
+    }
+
+    /// Sleep until the model next wants its idle FLOW permits checked, or
+    /// forever when it never will (ADR-0164).
+    fn idle_flow_check_wait(&self) -> impl Future<Output = ()> + use<> {
+        let now = std::time::Instant::now();
+        let wait = self
+            .state
+            .lock()
+            .model
+            .next_idle_flow_check(now)
+            .map(|at| at.saturating_duration_since(now));
+        async move {
+            match wait {
+                Some(wait) => tokio::time::sleep(wait).await,
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    /// Reclaim an idle FLOW permit for a sibling that waits for budget, or
+    /// serve the segment a sibling still opening held back for one delay, and
+    /// run what the model starts for it (ADR-0164). A model error is terminal,
+    /// as on every other arbitration.
+    fn reclaim_idle_flow(self: &Arc<Self>) {
+        let (actions, failed) = {
+            let mut state = self.state.lock();
+            match state.model.reclaim_idle_flow(std::time::Instant::now()) {
+                Ok(actions) => (actions, false),
+                Err(error) => {
+                    state.terminal_error = Some(error.to_string());
+                    (Vec::new(), true)
+                }
+            }
+        };
+        if failed {
+            self.notify.notify_waiters();
+        }
+        // `StopFlow` / `CloseChild` reclaim an idle permit for a sibling waiting
+        // for budget; `GrantFlow` serves a segment that a sibling still opening
+        // held back for one delay.
+        for action in &actions {
+            tracing::debug!(topic = %self.topic, ?action, "acting on an idle FLOW check");
+        }
+        self.spawn_actions(actions);
     }
 
     async fn wait_for_close(&self) {
@@ -11061,5 +11110,383 @@ mod tests {
                 capacity: MAX_ROUTE_EVENTS
             })
         ));
+    }
+
+    /// Run `check` under a subscriber that enables every event and discards
+    /// the output, so the idle-check log's fields are evaluated as in a
+    /// deployment that records them.
+    fn logging_every_event(check: impl FnOnce()) {
+        let log_every_event = tracing_subscriber::fmt()
+            .with_max_level(tracing_subscriber::filter::LevelFilter::TRACE)
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::with_default(log_every_event, check);
+    }
+
+    /// Two active sibling segments on one split DAG, both assigned.
+    fn two_segment_fixture() -> (
+        magnetar_proto::DagSnapshot,
+        magnetar_proto::ConsumerAssignment,
+    ) {
+        let parent = "topic://public/default/scaled";
+        let ranges = [(1, 0, 32_767), (2, 32_768, 65_535)];
+        let dag = magnetar_proto::pb::ScalableTopicDag {
+            epoch: 1,
+            segments: ranges
+                .iter()
+                .map(
+                    |&(segment_id, hash_start, hash_end)| magnetar_proto::pb::SegmentInfoProto {
+                        entry_bucket_splits: Vec::new(),
+                        segment_id,
+                        hash_start,
+                        hash_end,
+                        state: magnetar_proto::pb::SegmentState::Active as i32,
+                        parent_ids: Vec::new(),
+                        child_ids: Vec::new(),
+                        created_at_epoch: 0,
+                        sealed_at_epoch: None,
+                        created_at_ms: 0,
+                        sealed_at_ms: None,
+                        legacy_topic_name: None,
+                    },
+                )
+                .collect(),
+            segment_brokers: ranges
+                .iter()
+                .map(
+                    |&(segment_id, _, _)| magnetar_proto::pb::SegmentBrokerAddress {
+                        segment_id,
+                        broker_url: "pulsar://allowed.example:6650".to_owned(),
+                        broker_url_tls: None,
+                    },
+                )
+                .collect(),
+            controller_broker_url: Some("pulsar://allowed.example:6650".to_owned()),
+            controller_broker_url_tls: None,
+        };
+        let snapshot = magnetar_proto::DagSnapshot::try_from_pb(&dag).expect("valid DAG");
+        let assignment = magnetar_proto::ConsumerAssignment::try_from_pb(
+            &magnetar_proto::pb::ScalableConsumerAssignment {
+                layout_epoch: 1,
+                segments: ranges
+                    .iter()
+                    .map(|&(segment_id, hash_start, hash_end)| {
+                        magnetar_proto::pb::ScalableAssignedSegment {
+                            bucket_ranges: Vec::new(),
+                            segment_id,
+                            hash_start,
+                            hash_end,
+                            segment_topic: magnetar_proto::canonical_segment_topic(
+                                parent,
+                                magnetar_proto::KeyRange::new(hash_start, hash_end).expect("range"),
+                                magnetar_proto::SegmentId(segment_id),
+                            )
+                            .expect("segment topic"),
+                        }
+                    })
+                    .collect(),
+            },
+            parent,
+        )
+        .expect("valid assignment");
+        (snapshot, assignment)
+    }
+
+    /// A fixed one-permit budget whose permit sits on segment 1 while
+    /// segment 2 waits for budget (issue #946).
+    fn aggregate_inner_with_idle_permit(
+        receiver_budget: magnetar_proto::ReceiverBudget,
+    ) -> Arc<StreamConsumerInner> {
+        let (snapshot, assignment) = two_segment_fixture();
+        let (inner, _) = aggregate_inner_with_child_from_ordered_limits(
+            snapshot,
+            assignment,
+            magnetar_proto::OrderingMode::BrokerManaged,
+            receiver_budget,
+            magnetar_proto::MAX_FRAME_SIZE,
+        );
+        {
+            let mut state = inner.state.lock();
+            let generation = state
+                .model
+                .child_generation(
+                    &state.model.assignment().expect("assignment").segments()[1].source(),
+                )
+                .expect("segment 2 generation");
+            assert!(
+                state
+                    .model
+                    .child_opened(magnetar_proto::SegmentId(2), generation)
+                    .expect("segment 2 attached")
+                    .is_empty(),
+                "one permit, already on segment 1"
+            );
+        }
+        inner
+    }
+
+    #[tokio::test]
+    async fn idle_flow_check_sleeps_until_the_model_asks_and_forever_when_disabled() {
+        let delay = magnetar_proto::MIN_IDLE_PERMIT_RECLAIM;
+        let budget = magnetar_proto::ReceiverBudget::bytes(16 * 1024 * 1024)
+            .expect("budget")
+            .with_idle_permit_reclaim(delay);
+        let enabled = aggregate_inner_with_idle_permit(budget);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            enabled.idle_flow_check_wait(),
+        )
+        .await
+        .expect("the check is due within half a delay");
+
+        let disabled = aggregate_inner_with_idle_permit(budget.without_idle_permit_reclaim());
+        assert!(
+            tokio::time::timeout(delay * 50, disabled.idle_flow_check_wait())
+                .await
+                .is_err(),
+            "a disabled reclaim never wakes the control loop"
+        );
+        disabled.reclaim_idle_flow();
+        assert_eq!(
+            disabled
+                .state
+                .lock()
+                .model
+                .segment_phase(magnetar_proto::SegmentId(1)),
+            Some(&magnetar_proto::SegmentPhase::Flowing),
+            "and a check run anyway leaves the parked permit where it is"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_permit_is_reclaimed_by_closing_its_child() {
+        let delay = magnetar_proto::MIN_IDLE_PERMIT_RECLAIM;
+        let inner = aggregate_inner_with_idle_permit(
+            magnetar_proto::ReceiverBudget::bytes(16 * 1024 * 1024)
+                .expect("budget")
+                .with_idle_permit_reclaim(delay),
+        );
+        inner.reclaim_idle_flow();
+        assert_eq!(
+            inner
+                .state
+                .lock()
+                .model
+                .segment_phase(magnetar_proto::SegmentId(1)),
+            Some(&magnetar_proto::SegmentPhase::Flowing),
+            "the first check only observes the idle permit"
+        );
+        tokio::time::sleep(delay * 2).await;
+        logging_every_event(|| inner.reclaim_idle_flow());
+        let state = inner.state.lock();
+        assert_eq!(
+            state.model.segment_phase(magnetar_proto::SegmentId(1)),
+            Some(&magnetar_proto::SegmentPhase::Closing),
+            "the idle child closes to return its permit"
+        );
+        assert_eq!(
+            state
+                .model
+                .pending_ownership()
+                .iter()
+                .map(magnetar_proto::SegmentSource::segment_id)
+                .collect::<Vec<_>>(),
+            [magnetar_proto::SegmentId(1)],
+            "and reopens on the same segment once closed"
+        );
+        assert!(
+            !state.tasks.is_empty(),
+            "the close runs on a tracked aggregate task"
+        );
+    }
+
+    /// A fixed one-permit budget on which segment 1 received while segment 2
+    /// is still opening, so segment 1 leaves the free permit to segment 2
+    /// (issue #946, ADR-0164). Returns the aggregate and segment 1's
+    /// generation.
+    fn aggregate_inner_deferring_to_an_opening_sibling(
+        receiver_budget: magnetar_proto::ReceiverBudget,
+    ) -> (Arc<StreamConsumerInner>, magnetar_proto::ChildGeneration) {
+        let (snapshot, assignment) = two_segment_fixture();
+        let (inner, _) = aggregate_inner_with_child_from_ordered_limits(
+            snapshot,
+            assignment,
+            magnetar_proto::OrderingMode::BrokerManaged,
+            receiver_budget,
+            magnetar_proto::MAX_FRAME_SIZE,
+        );
+        let generation = {
+            let mut state = inner.state.lock();
+            let (&(segment_id, generation), &reservation) = state
+                .flow_reservations
+                .iter()
+                .next()
+                .expect("segment 1 holds the permit");
+            let arrival = state
+                .model
+                .message_arrived(segment_id, generation, reservation, 0)
+                .expect("arrival on segment 1");
+            assert!(
+                arrival.actions.is_empty(),
+                "the permit waits for segment 2, got {:?}",
+                arrival.actions
+            );
+            generation
+        };
+        (inner, generation)
+    }
+
+    #[tokio::test]
+    async fn opening_priority_lapse_serves_the_held_back_segment() {
+        let delay = magnetar_proto::MIN_IDLE_PERMIT_RECLAIM;
+        let (inner, _) = aggregate_inner_deferring_to_an_opening_sibling(
+            magnetar_proto::ReceiverBudget::bytes(16 * 1024 * 1024)
+                .expect("budget")
+                .with_idle_permit_reclaim(delay),
+        );
+        inner.reclaim_idle_flow();
+        assert_eq!(
+            inner
+                .state
+                .lock()
+                .model
+                .segment_phase(magnetar_proto::SegmentId(1)),
+            Some(&magnetar_proto::SegmentPhase::OpenBlocked(
+                magnetar_proto::FlowBlock::Budget
+            )),
+            "the first check only observes the held-back segment"
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            inner.idle_flow_check_wait(),
+        )
+        .await
+        .expect("the lapse is due within one delay");
+        tokio::time::sleep(delay * 2).await;
+        logging_every_event(|| inner.reclaim_idle_flow());
+        // Segment 1 now flows and segment 2 is still opening: nothing waits
+        // for budget, so the next check has nothing to observe.
+        inner.reclaim_idle_flow();
+        let state = inner.state.lock();
+        assert_eq!(
+            state.model.segment_phase(magnetar_proto::SegmentId(1)),
+            Some(&magnetar_proto::SegmentPhase::Flowing),
+            "the lapsed priority serves segment 1"
+        );
+        assert!(state.terminal_error.is_none());
+        assert!(
+            !state.tasks.is_empty(),
+            "its FLOW runs on a tracked aggregate task"
+        );
+    }
+
+    #[tokio::test]
+    async fn opening_priority_lapse_failure_is_terminal() {
+        let delay = magnetar_proto::MIN_IDLE_PERMIT_RECLAIM;
+        let (inner, generation) = aggregate_inner_deferring_to_an_opening_sibling(
+            magnetar_proto::ReceiverBudget::bytes(16 * 1024 * 1024)
+                .expect("budget")
+                .with_idle_permit_reclaim(delay),
+        );
+        inner.reclaim_idle_flow();
+        inner
+            .state
+            .lock()
+            .model
+            .set_pre_terminal_reservations_for_test(
+                magnetar_proto::SegmentId(1),
+                generation,
+                usize::MAX,
+            )
+            .expect("inject corrupted counter boundary");
+        tokio::time::sleep(delay * 2).await;
+        inner.reclaim_idle_flow();
+        let state = inner.state.lock();
+        assert_eq!(
+            state.terminal_error.as_deref(),
+            Some("segment 1 pre-terminal reservation counter exhausted")
+        );
+        assert!(
+            state.tasks.is_empty(),
+            "nothing is spawned for a failed grant"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_permit_reclaim_drains_a_holder_with_pending_work() {
+        let delay = magnetar_proto::MIN_IDLE_PERMIT_RECLAIM;
+        let inner = aggregate_inner_with_idle_permit(
+            magnetar_proto::ReceiverBudget::bytes(16 * 1024 * 1024)
+                .expect("budget")
+                .with_idle_permit_reclaim(delay),
+        );
+        let generation = {
+            let mut state = inner.state.lock();
+            let (&(segment_id, generation), _) = state
+                .flow_reservations
+                .iter()
+                .next()
+                .expect("segment 1 holds the permit");
+            state
+                .model
+                .begin_pre_terminal_reservation(segment_id, generation)
+                .expect("work accepted on segment 1");
+            generation
+        };
+        inner.reclaim_idle_flow();
+        tokio::time::sleep(delay * 2).await;
+        inner.reclaim_idle_flow();
+        let mut state = inner.state.lock();
+        assert_eq!(
+            state.model.segment_phase(magnetar_proto::SegmentId(1)),
+            Some(&magnetar_proto::SegmentPhase::Draining),
+            "work accepted before the reclaim holds the drain open"
+        );
+        let settled = state
+            .model
+            .settle_pre_terminal_reservation(magnetar_proto::SegmentId(1), generation)
+            .expect("work settles");
+        assert!(
+            matches!(
+                settled.as_slice(),
+                [magnetar_proto::StreamConsumerAction::CloseChild { source, .. }]
+                    if source.segment_id() == magnetar_proto::SegmentId(1)
+            ),
+            "the settled drain closes the child, got {settled:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn closed_aggregate_never_wakes_for_an_idle_flow_check() {
+        let delay = magnetar_proto::MIN_IDLE_PERMIT_RECLAIM;
+        let inner = aggregate_inner_with_idle_permit(
+            magnetar_proto::ReceiverBudget::bytes(16 * 1024 * 1024)
+                .expect("budget")
+                .with_idle_permit_reclaim(delay),
+        );
+        {
+            let mut state = inner.state.lock();
+            let closes = state.model.close().expect("close the aggregate");
+            for action in closes {
+                if let magnetar_proto::StreamConsumerAction::CloseChild {
+                    source,
+                    child_generation,
+                    ..
+                } = action
+                {
+                    state
+                        .model
+                        .child_closed(source.segment_id(), child_generation)
+                        .expect("child closed");
+                }
+            }
+            assert_eq!(state.model.phase(), magnetar_proto::AggregatePhase::Closed);
+        }
+        assert!(
+            tokio::time::timeout(delay * 50, inner.idle_flow_check_wait())
+                .await
+                .is_err(),
+            "a closed aggregate never needs an idle-permit check"
+        );
     }
 }

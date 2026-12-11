@@ -1678,6 +1678,121 @@ where
     }
 }
 
+/// Issue #946, ADR-0164: a fixed 16 MiB budget holds one FLOW permit for two
+/// segments. Every message carries one key, so one segment carries all the
+/// traffic: after each delivery the permit rotates to the quiet sibling, and
+/// only the idle-permit reclaim hands it back. The busy segment must still
+/// deliver every message, acknowledged one at a time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_fixed_budget_reclaims_an_idle_sibling_permit() -> TestResult {
+    let (service_url, container, _proxy) = start_hardened_broker().await?;
+    let client = PulsarClient::builder()
+        .service_url(service_url.clone())
+        .build()
+        .await?;
+    let result = exercise_idle_sibling_reclaim(&client, &container, &service_url).await;
+    client.close().await;
+    result
+}
+
+#[cfg(feature = "moonpool")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_fixed_budget_reclaims_an_idle_sibling_permit_moonpool() -> TestResult {
+    let (service_url, container, _proxy) = start_hardened_broker().await?;
+    let client = connect_moonpool(&service_url).await?;
+    let result = exercise_idle_sibling_reclaim(&client, &container, &service_url).await;
+    client.close().await;
+    result
+}
+
+async fn exercise_idle_sibling_reclaim<E: magnetar::Engine>(
+    client: &PulsarClient<E>,
+    container: &PulsarContainer,
+    service_url: &str,
+) -> TestResult
+where
+    E::ClientState: magnetar::SegmentSubscriberApi,
+{
+    // Short enough that the churn while the bundled publisher's JVM starts
+    // stays far below `RECEIVE_TIMEOUT`, even at the eight-fold backoff cap.
+    const IDLE_PERMIT_RECLAIM: Duration = Duration::from_millis(100);
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let topic = unique_scalable_topic("idle-sibling", &suffix);
+    let subscription = format!("idle-sibling-{suffix}");
+    create_scalable_topic(container, &topic, 2).await?;
+    let exercise: TestResult = async {
+        let budget = ReceiverBudget::bytes(STREAM_BUDGET_BYTES)?
+            .with_idle_permit_reclaim(IDLE_PERMIT_RECLAIM);
+        let consumer = client
+            .scalable_stream_consumer(&topic, Arc::new(BytesSchema::new()))
+            .subscription(&subscription)
+            .consumer_name(format!("idle-sibling-consumer-{suffix}"))
+            .receiver_budget(budget)
+            .ordering_mode(OrderingMode::BrokerManaged)
+            .subscribe()
+            .await?;
+        wait_for_status_with_events(&consumer, "two attached segments on one permit", |status| {
+            status.assigned_segments() == 2
+                && status.attached_segments() == 2
+                && status.receiver_budget_limit() == STREAM_BUDGET_BYTES
+        })
+        .await?;
+
+        let expected = payloads(&format!("idle-sibling-{suffix}"), 4);
+        publish_scalable_messages_with_key(
+            container,
+            service_url,
+            &topic,
+            &expected,
+            Some("busy-key"),
+        )
+        .await?;
+        let mut remaining: BTreeSet<String> = expected.iter().cloned().collect();
+        let mut sources = BTreeSet::new();
+        for index in 0..expected.len() {
+            let message = tokio::time::timeout(RECEIVE_TIMEOUT, consumer.receive())
+                .await
+                .map_err(|_| {
+                    format!(
+                        "busy segment starved behind its idle sibling: message {} of {} not \
+                         delivered within {RECEIVE_TIMEOUT:?}; status {:?}",
+                        index + 1,
+                        expected.len(),
+                        consumer.status()
+                    )
+                })??;
+            let value = std::str::from_utf8(message.value().as_ref())?.to_owned();
+            if !remaining.remove(&value) {
+                return Err(format!("unexpected or duplicate payload `{value}`").into());
+            }
+            sources.insert(message.source().clone());
+            consumer.acknowledge(&message).await?;
+        }
+        if sources.len() != 1 {
+            return Err(format!("one key must map to one segment, got {sources:?}").into());
+        }
+        if consumer.delivered_position().len() != 1 {
+            return Err(format!(
+                "the busy segment's delivered position must survive the reclaims, got {:?}",
+                consumer.delivered_position()
+            )
+            .into());
+        }
+        consumer.close().await?;
+        wait_for_consumer_count(container, &topic, &subscription, 0).await
+    }
+    .await;
+    let cleanup = force_delete_scalable_topics(container, &[topic]).await;
+    match (exercise, cleanup) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(error), Err(cleanup_error)) => Err(format!(
+            "idle-sibling reclaim failed: {error}; cleanup also failed: {cleanup_error}"
+        )
+        .into()),
+    }
+}
+
 /// Java GA V5EntryBucketDispatchTest's one-segment/two-consumer contract:
 /// whole keys retain one owner and FIFO order; cumulative acknowledgements
 /// translate to individual Key_Shared acknowledgements, including transactions.

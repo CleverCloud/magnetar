@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use bytes::{Buf as _, Bytes, BytesMut};
 use prost::Message as _;
@@ -127,6 +128,18 @@ pub enum BudgetUse {
     RetiringChild,
 }
 
+/// How long a FLOW permit may sit unused on one child while a sibling waits
+/// for budget before the aggregate reclaims it (ADR-0164).
+pub const DEFAULT_IDLE_PERMIT_RECLAIM: Duration = Duration::from_secs(1);
+
+/// Shortest idle-permit reclaim delay a budget accepts; shorter requests are
+/// raised to it so the runtime check cannot spin (ADR-0164).
+pub const MIN_IDLE_PERMIT_RECLAIM: Duration = Duration::from_millis(10);
+
+/// Factor by which consecutive reclaims that no arrival followed can stretch
+/// the idle-permit reclaim delay (ADR-0164).
+const MAX_IDLE_PERMIT_RECLAIM_BACKOFF: u32 = 3;
+
 /// Validated aggregate receive budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReceiverBudget {
@@ -135,6 +148,9 @@ pub struct ReceiverBudget {
     /// top of the configured size: one `MAX_FRAME_SIZE` for each assigned
     /// segment beyond the first.
     growth: Option<usize>,
+    /// How long a permit may sit unused while a sibling waits for budget
+    /// before the aggregate reclaims it; `None` disables the reclaim.
+    idle_permit_reclaim: Option<Duration>,
 }
 
 impl ReceiverBudget {
@@ -147,8 +163,13 @@ impl ReceiverBudget {
     /// aggregate is assigned. One maximum-frame FLOW permit costs
     /// [`MAX_FRAME_SIZE`], so a budget that holds fewer permits than there are
     /// assigned segments lets a permit parked on a segment without traffic keep
-    /// every busier segment from receiving. Use [`Self::growing_bytes`] to have
-    /// the aggregate add room for one permit per assigned segment.
+    /// every busier segment from receiving until the aggregate reclaims it,
+    /// after [`DEFAULT_IDLE_PERMIT_RECLAIM`] by default (see
+    /// [`Self::with_idle_permit_reclaim`]). The reclaim waits for the
+    /// application to settle every delivery of the child holding the permit,
+    /// so keeping one of them while waiting for a sibling's message still
+    /// stalls. Use [`Self::growing_bytes`] to have the aggregate add room for
+    /// one permit per assigned segment.
     ///
     /// # Errors
     ///
@@ -163,6 +184,7 @@ impl ReceiverBudget {
         Ok(Self {
             bytes,
             growth: None,
+            idle_permit_reclaim: Some(DEFAULT_IDLE_PERMIT_RECLAIM),
         })
     }
 
@@ -183,6 +205,41 @@ impl ReceiverBudget {
             growth: Some(0),
             ..budget
         })
+    }
+
+    /// Reclaim a FLOW permit that sat unused for `delay` while a sibling
+    /// waited for budget (ADR-0164).
+    ///
+    /// The aggregate closes the child holding the idle permit once its
+    /// deliveries settle and reopens it on the same segment, which returns the
+    /// permit to the budget: Pulsar has no command to take a granted permit
+    /// back. A `delay` below [`MIN_IDLE_PERMIT_RECLAIM`] is raised to it. The
+    /// delay doubles, up to 8 times `delay`, after each reclaim that no
+    /// arrival followed, and returns to `delay` on the next arrival.
+    #[must_use]
+    pub fn with_idle_permit_reclaim(self, delay: Duration) -> Self {
+        Self {
+            idle_permit_reclaim: Some(delay.max(MIN_IDLE_PERMIT_RECLAIM)),
+            ..self
+        }
+    }
+
+    /// Never reclaim an idle FLOW permit: a permit parked on a segment without
+    /// traffic then keeps every sibling that waits for budget from receiving
+    /// until that segment receives a frame.
+    #[must_use]
+    pub const fn without_idle_permit_reclaim(self) -> Self {
+        Self {
+            idle_permit_reclaim: None,
+            ..self
+        }
+    }
+
+    /// Delay after which an idle FLOW permit is reclaimed, or `None` when the
+    /// reclaim is disabled.
+    #[must_use]
+    pub const fn idle_permit_reclaim(self) -> Option<Duration> {
+        self.idle_permit_reclaim
     }
 
     /// Configured aggregate bytes, including cleanup reserve.
@@ -367,15 +424,26 @@ impl ReceiverBudgetState {
             })
     }
 
+    /// Data bytes a FLOW permit may take once the authority headroom still
+    /// unused is set aside.
+    fn flow_available(&self) -> usize {
+        let authority_remaining =
+            RECEIVER_BUDGET_AUTHORITY_HEADROOM.saturating_sub(self.authority_used());
+        self.data_available().saturating_sub(authority_remaining)
+    }
+
+    /// FLOW permits the ledger could grant right now.
+    fn flow_permits_available(&self) -> usize {
+        self.flow_available() / MAX_FRAME_SIZE
+    }
+
     /// Reserve one max-frame message permit before emitting FLOW.
     ///
     /// # Errors
     ///
     /// Returns [`BudgetError::Exhausted`] without mutating the ledger.
     pub fn reserve_flow(&mut self) -> Result<BudgetReservationId, BudgetError> {
-        let authority_used = self.authority_used();
-        let authority_remaining = RECEIVER_BUDGET_AUTHORITY_HEADROOM.saturating_sub(authority_used);
-        let flow_available = self.data_available().saturating_sub(authority_remaining);
+        let flow_available = self.flow_available();
         if MAX_FRAME_SIZE > flow_available {
             return Err(BudgetError::Exhausted {
                 requested: MAX_FRAME_SIZE,
@@ -1064,6 +1132,9 @@ struct ChildState {
     bucket_shared: bool,
     acknowledgement_generation: u64,
     confirmed_cumulative: Option<crate::MessageId>,
+    /// The child drains only to return an idle permit (ADR-0164) and reopens
+    /// on the same source, so the segment's delivered position survives it.
+    reclaiming_idle_permit: bool,
 }
 
 impl ChildState {
@@ -1086,6 +1157,54 @@ impl ChildState {
             self.handoff_settled()
         }
     }
+}
+
+/// A message permit seen unused while a sibling waited for budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IdlePermit {
+    generation: ChildGeneration,
+    reservation: BudgetReservationId,
+    since: Instant,
+}
+
+/// Idle-permit reclaim bookkeeping (ADR-0164). Time enters only through
+/// [`StreamConsumerModel::reclaim_idle_flow`], so every other entry stays
+/// clock-free.
+#[derive(Debug, Clone, Default)]
+struct IdlePermitReclaim {
+    /// Per child, the permit last seen idle and the instant it was first seen
+    /// so. An entry whose child no longer holds that permit is stale and is
+    /// dropped on the next check.
+    observed: BTreeMap<SegmentId, IdlePermit>,
+    /// Doublings applied to the configured delay: each reclaim adds one for
+    /// the next, up to `MAX_IDLE_PERMIT_RECLAIM_BACKOFF`, and any arrival
+    /// clears them, so an aggregate whose segments are all quiet reclaims
+    /// ever more rarely instead of cycling its children at a fixed rate.
+    backoff: u32,
+    /// The segment served last, first seen refused its next permit because a
+    /// sibling is still opening. The priority lapses one configured delay
+    /// later, so a sibling whose broker does not answer cannot hold it back
+    /// for longer.
+    deferred: Option<DeferredGrant>,
+}
+
+/// A permit the segment served last leaves to a sibling still opening.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeferredGrant {
+    segment_id: SegmentId,
+    generation: ChildGeneration,
+    since: Instant,
+}
+
+/// Whether [`StreamConsumerModel::arbitrate_flow_with`] lets a sibling still
+/// opening take the next permit ahead of the segment served last (ADR-0164).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpeningPriority {
+    /// The segment served last waits while a sibling opens and the budget
+    /// could not hold a permit for each of them.
+    Honour,
+    /// The wait has lasted one reclaim delay: grant in plain rotation.
+    Lapsed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2308,6 +2427,7 @@ pub struct StreamConsumerModel {
     budget: ReceiverBudgetState,
     phase: AggregatePhase,
     flow_cursor: Option<SegmentId>,
+    idle_reclaim: IdlePermitReclaim,
 }
 
 impl StreamConsumerModel {
@@ -2353,6 +2473,7 @@ impl StreamConsumerModel {
             budget: ReceiverBudgetState::new(budget),
             phase: AggregatePhase::Open,
             flow_cursor: None,
+            idle_reclaim: IdlePermitReclaim::default(),
         })
     }
 
@@ -2459,6 +2580,221 @@ impl StreamConsumerModel {
     #[must_use]
     pub fn pending_ownership(&self) -> Vec<SegmentSource> {
         self.pending_ownership.values().cloned().collect()
+    }
+
+    /// `configured` stretched by the current idle-permit reclaim backoff.
+    const fn backed_off(&self, configured: Duration) -> Duration {
+        configured.saturating_mul(1_u32 << self.idle_reclaim.backoff)
+    }
+
+    /// Whether `segment_id`, served the last permit (`last_served`), leaves
+    /// the next one to a sibling still opening (ADR-0164).
+    ///
+    /// It does while the reclaim is enabled, the segment finishes no chunk
+    /// chain, and the budget could not hold a permit for it and for every
+    /// sibling still opening: granting it would park that sibling in
+    /// `OpenBlocked(Budget)` behind a permit nothing may consume (issue #946).
+    fn defers_to_opening_sibling(
+        &self,
+        segment_id: SegmentId,
+        last_served: Option<SegmentId>,
+        assembly: Option<BudgetReservationId>,
+    ) -> bool {
+        if last_served != Some(segment_id)
+            || assembly.is_some()
+            || self.budget.budget.idle_permit_reclaim().is_none()
+        {
+            return false;
+        }
+        let opening = self
+            .children
+            .values()
+            .filter(|child| child.phase == SegmentPhase::Opening)
+            .count();
+        opening != 0 && self.budget.flow_permits_available() <= opening
+    }
+
+    /// The segment served last when a free permit waits for a sibling still
+    /// opening rather than going to it.
+    fn deferred_by_opening_sibling(&self) -> Option<(SegmentId, ChildGeneration)> {
+        let segment_id = self.flow_cursor?;
+        let child = self.children.get(&segment_id)?;
+        (child.phase == SegmentPhase::OpenBlocked(FlowBlock::Budget)
+            && self.budget.flow_permits_available() != 0
+            && self.defers_to_opening_sibling(
+                segment_id,
+                self.flow_cursor,
+                child.chunk_assemblies.first().copied(),
+            ))
+        .then_some((segment_id, child.generation))
+    }
+
+    /// When the runtime should next call [`Self::reclaim_idle_flow`], or
+    /// `None` once it never needs to: the budget disables the reclaim or the
+    /// aggregate is closed (ADR-0164).
+    ///
+    /// It is half the configured delay after `now`, or earlier when a permit
+    /// under observation becomes reclaimable, or a deferred grant lapses,
+    /// first. A permit that turns idle is therefore observed within half a
+    /// delay and reclaimed at most one and a half delays, stretched by any
+    /// backoff, after it did.
+    #[must_use]
+    pub fn next_idle_flow_check(&self, now: Instant) -> Option<Instant> {
+        if self.phase == AggregatePhase::Closed {
+            return None;
+        }
+        let configured = self.budget.budget.idle_permit_reclaim()?;
+        let delay = self.backed_off(configured);
+        let poll = crate::time::deadline_with_clamp(now, configured / 2);
+        let lapse = self.idle_reclaim.deferred.map_or(poll, |deferred| {
+            crate::time::deadline_with_clamp(deferred.since, configured)
+        });
+        Some(
+            self.idle_reclaim
+                .observed
+                .values()
+                .map(|idle| crate::time::deadline_with_clamp(idle.since, delay))
+                .fold(poll.min(lapse), Instant::min),
+        )
+    }
+
+    /// Observe idle FLOW permits at `now` and reclaim one that has sat unused
+    /// past the reclaim delay while a sibling waited for budget (ADR-0164).
+    ///
+    /// A permit is idle while its child, `Flowing` for a complete message, has
+    /// not consumed it; chunk continuations are never reclaimed because they
+    /// finish a chain already reserved. Nothing is observed unless a sibling is
+    /// `OpenBlocked(Budget)`, and every permit costs the same, so that sibling
+    /// is granted the released one. The reclaimed child drains like a lost
+    /// one, without waiting for its outstanding permit, and its close reopens
+    /// the same segment: the close returns the permit to the budget, which
+    /// grants it to a waiting sibling before the replacement has opened.
+    ///
+    /// The same check lapses the priority of a sibling still opening: once
+    /// the segment served last has been refused a free permit for one
+    /// configured delay, it is granted that permit in plain rotation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the completion-counter exhaustion of that grant, as every
+    /// other arbitration does.
+    pub fn reclaim_idle_flow(
+        &mut self,
+        now: Instant,
+    ) -> Result<Vec<StreamConsumerAction>, StreamConsumerModelError> {
+        let Some(configured) = self.budget.budget.idle_permit_reclaim() else {
+            return Ok(Vec::new());
+        };
+        let delay = self.backed_off(configured);
+        // Every permit costs the same `MAX_FRAME_SIZE`, so a sibling refused one
+        // for budget is granted the next one released.
+        let waiting = self.phase == AggregatePhase::Open
+            && self
+                .children
+                .values()
+                .any(|child| child.phase == SegmentPhase::OpenBlocked(FlowBlock::Budget));
+        if !waiting {
+            self.idle_reclaim.observed.clear();
+            self.idle_reclaim.deferred = None;
+            return Ok(Vec::new());
+        }
+        let deferred = self
+            .deferred_by_opening_sibling()
+            .map(|(segment_id, generation)| {
+                let since = self
+                    .idle_reclaim
+                    .deferred
+                    .filter(|deferred| {
+                        deferred.segment_id == segment_id && deferred.generation == generation
+                    })
+                    .map_or(now, |deferred| deferred.since);
+                DeferredGrant {
+                    segment_id,
+                    generation,
+                    since,
+                }
+            });
+        self.idle_reclaim.deferred = deferred;
+        if deferred.is_some_and(|deferred| {
+            crate::time::deadline_with_clamp(deferred.since, configured) <= now
+        }) {
+            self.idle_reclaim.deferred = None;
+            return self.arbitrate_flow_with(OpeningPriority::Lapsed);
+        }
+        let previous = core::mem::take(&mut self.idle_reclaim.observed);
+        for (segment_id, child) in &self.children {
+            let (SegmentPhase::Flowing, Some(reservation), Some(FlowPurpose::Message)) =
+                (&child.phase, child.flow_reservation, child.flow_purpose)
+            else {
+                continue;
+            };
+            let since = previous
+                .get(segment_id)
+                .filter(|idle| {
+                    idle.generation == child.generation && idle.reservation == reservation
+                })
+                .map_or(now, |idle| idle.since);
+            self.idle_reclaim.observed.insert(
+                *segment_id,
+                IdlePermit {
+                    generation: child.generation,
+                    reservation,
+                    since,
+                },
+            );
+        }
+        let due = self
+            .idle_reclaim
+            .observed
+            .iter()
+            .filter(|(_, idle)| crate::time::deadline_with_clamp(idle.since, delay) <= now)
+            .min_by_key(|(segment_id, idle)| (idle.since, **segment_id))
+            .map(|(segment_id, _)| *segment_id);
+        let Some(segment_id) = due else {
+            return Ok(Vec::new());
+        };
+        self.idle_reclaim.observed.remove(&segment_id);
+        self.idle_reclaim.backoff = self
+            .idle_reclaim
+            .backoff
+            .saturating_add(1)
+            .min(MAX_IDLE_PERMIT_RECLAIM_BACKOFF);
+        // The observed permit belongs to a present child: it was read from
+        // `children` above, so the lookup always finds it.
+        Ok(self
+            .children
+            .get_mut(&segment_id)
+            .map(|child| {
+                self.pending_ownership
+                    .insert(segment_id, child.source.clone());
+                child.wait_for_flow_drain = false;
+                child.reclaiming_idle_permit = true;
+                child.phase = SegmentPhase::Draining;
+                let source = child.source.clone();
+                let controller_incarnation = child.controller_incarnation;
+                let child_generation = child.generation;
+                if child.drain_settled() {
+                    child.phase = SegmentPhase::Closing;
+                    StreamConsumerAction::CloseChild {
+                        source,
+                        controller_incarnation,
+                        child_generation,
+                    }
+                } else {
+                    StreamConsumerAction::StopFlow {
+                        source,
+                        controller_incarnation,
+                        child_generation,
+                    }
+                }
+            })
+            .into_iter()
+            .collect())
+    }
+
+    /// Record that a child consumed a permit, which ends the reclaim backoff.
+    const fn note_permit_consumed(&mut self) {
+        self.idle_reclaim.backoff = 0;
     }
 
     /// Immutable lifecycle/resource snapshot for runtime status surfaces.
@@ -3128,6 +3464,7 @@ impl StreamConsumerModel {
                     bucket_shared: !bucket_ranges.is_empty(),
                     acknowledgement_generation: 0,
                     confirmed_cumulative: None,
+                    reclaiming_idle_permit: false,
                 },
             );
             actions.push(StreamConsumerAction::OpenChild {
@@ -3227,6 +3564,7 @@ impl StreamConsumerModel {
 
         let owner = child.owner();
         let source = child.source.clone();
+        let reclaiming_idle_permit = child.reclaiming_idle_permit;
         let completed_sealed = self.completed.contains(&segment_id)
             && self
                 .dag
@@ -3260,6 +3598,12 @@ impl StreamConsumerModel {
                     .ok_or(StreamConsumerModelError::GenerationExhausted)
             })
             .transpose()?;
+        // A reclaimed permit reopens the same source, whose deliveries all
+        // settled before the close: what was delivered stays delivered.
+        let keeps_delivered_position = reclaiming_idle_permit
+            && replacement
+                .as_ref()
+                .is_some_and(|(next, ..)| *next == source);
 
         let released = self.budget.release_owner(owner);
         self.live_deliveries
@@ -3287,6 +3631,7 @@ impl StreamConsumerModel {
                     bucket_shared,
                     acknowledgement_generation: 0,
                     confirmed_cumulative: None,
+                    reclaiming_idle_permit: false,
                 },
             );
             actions.push(StreamConsumerAction::OpenChild {
@@ -3301,7 +3646,7 @@ impl StreamConsumerModel {
             self.assignment = None;
             self.clear_delivered_positions()?;
         } else {
-            if self.delivered_positions.remove(&source).is_some() {
+            if !keeps_delivered_position && self.delivered_positions.remove(&source).is_some() {
                 if self.delivered_positions.is_empty() {
                     self.clear_delivered_positions()?;
                 } else {
@@ -3579,6 +3924,7 @@ impl StreamConsumerModel {
             reservation: next_flow,
             purpose: FlowPurpose::ChunkContinuation { assembly },
         };
+        staged.note_permit_consumed();
         *self = staged;
         Ok(ChunkAssemblyTransition {
             assembly,
@@ -3810,6 +4156,7 @@ impl StreamConsumerModel {
                 if child.phase == SegmentPhase::Flowing {
                     child.phase = SegmentPhase::OpenBlocked(FlowBlock::Budget);
                 }
+                staged.note_permit_consumed();
                 let actions = staged.arbitrate_flow()?;
                 *self = staged;
                 Ok((retained, actions))
@@ -3943,6 +4290,7 @@ impl StreamConsumerModel {
         if child.phase == SegmentPhase::Flowing {
             child.phase = SegmentPhase::OpenBlocked(FlowBlock::Budget);
         }
+        self.note_permit_consumed();
         let actions = self.arbitrate_flow()?;
         Ok(ArrivalTransition {
             retained: reservation,
@@ -5179,6 +5527,13 @@ impl StreamConsumerModel {
     }
 
     fn arbitrate_flow(&mut self) -> Result<Vec<StreamConsumerAction>, StreamConsumerModelError> {
+        self.arbitrate_flow_with(OpeningPriority::Honour)
+    }
+
+    fn arbitrate_flow_with(
+        &mut self,
+        priority: OpeningPriority,
+    ) -> Result<Vec<StreamConsumerAction>, StreamConsumerModelError> {
         if self.phase != AggregatePhase::Open {
             return Ok(Vec::new());
         }
@@ -5215,7 +5570,13 @@ impl StreamConsumerModel {
         // chain, so it is served before any sibling that could take that frame.
         // The sort is stable, so the round-robin order holds within each group.
         candidates.sort_by_key(|(_, _, _, assembly)| assembly.is_none());
+        let last_served = self.flow_cursor;
         for (segment_id, owner, current_pre_terminal_reservations, assembly) in candidates {
+            if priority == OpeningPriority::Honour
+                && self.defers_to_opening_sibling(segment_id, last_served, assembly)
+            {
+                continue;
+            }
             let exhausted = StreamConsumerModelError::CompletionCounterExhausted {
                 segment_id,
                 kind: "pre-terminal reservation",
@@ -8041,25 +8402,18 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn fixed_budget_parks_its_only_permit_on_a_segment_that_received_while_a_sibling_opened() {
-        // Issue #946: a fixed 16 MiB budget holds one FLOW permit (data limit
-        // 16,711,680 minus the 8,388,744-byte authority headroom leaves
-        // 8,322,936 bytes, one permit costs 5,242,880). When segment 1 receives
-        // while segment 2 is still opening, the arbiter hands the permit back
-        // to segment 1, the only eligible child. Segment 2 then attaches with
-        // no room left and waits behind a permit that only a further arrival
-        // on segment 1 releases: the residual ADR-0141 leaves to explicit
-        // budgets.
-        let mut model = StreamConsumerModel::new(
-            "topic://t/n/x".to_owned(),
-            ConsumerInstanceId(10),
-            ControllerIncarnation(3),
-            OrderingMode::BrokerManaged,
-            split_dag(),
-            ReceiverBudget::bytes(16 * 1024 * 1024).expect("budget"),
-        )
-        .expect("model");
+    /// Assign segments 1 and 2 on `budget` and open segment 1 alone, then
+    /// deliver its first message while segment 2 is still opening. Returns the
+    /// model, both child generations, and the arrival's actions.
+    fn segment_one_receives_while_two_opens(
+        budget: ReceiverBudget,
+    ) -> (
+        StreamConsumerModel,
+        ChildGeneration,
+        ChildGeneration,
+        Vec<StreamConsumerAction>,
+    ) {
+        let mut model = model_with_budget(budget);
         let opens = model
             .apply_assignment(assignment(1, &[1, 2]))
             .expect("assignment");
@@ -8068,19 +8422,80 @@ mod tests {
         let first = model
             .child_opened(SegmentId(1), generation_one)
             .expect("first child");
-
-        // Segment 2 is still opening when segment 1's message arrives.
         let arrival = model
             .message_arrived(SegmentId(1), generation_one, flow_reservation(&first), 0)
             .expect("arrival on segment 1");
+        (model, generation_one, generation_two, arrival.actions)
+    }
+
+    #[test]
+    fn fixed_budget_leaves_the_permit_to_a_sibling_still_opening() {
+        // Issue #946, ADR-0164: a fixed 16 MiB budget holds one FLOW permit
+        // (data limit 16,711,680 minus the 8,388,744-byte authority headroom
+        // leaves 8,322,936 bytes, one permit costs 5,242,880). Segment 1
+        // receives while segment 2 is still opening: handing the permit back
+        // to segment 1 would park segment 2 behind it, so it waits for
+        // segment 2 instead.
+        let (mut model, generation_one, generation_two, arrival) =
+            segment_one_receives_while_two_opens(fixed_16_mib());
+        assert!(
+            arrival.is_empty(),
+            "segment 1 leaves the permit to opening segment 2, got {arrival:?}"
+        );
         assert_eq!(
-            granted_to(&arrival.actions, SegmentId(1)).map(|(_, purpose)| purpose),
-            Some(FlowPurpose::Message),
-            "the only eligible child regains the permit, got {:?}",
-            arrival.actions
+            model.segment_phase(SegmentId(1)),
+            Some(&SegmentPhase::OpenBlocked(FlowBlock::Budget))
         );
 
-        // Segment 2 attaches with too little left for a second permit.
+        let opened = model
+            .child_opened(SegmentId(2), generation_two)
+            .expect("second child");
+        let reservation_two = match opened.as_slice() {
+            [
+                StreamConsumerAction::GrantFlow {
+                    source,
+                    reservation,
+                    purpose: FlowPurpose::Message,
+                    ..
+                },
+            ] if source.segment_id() == SegmentId(2) => *reservation,
+            other => panic!("expected the permit for segment 2, got {other:?}"),
+        };
+        assert!(
+            model.next_idle_flow_check(Instant::now()).is_some(),
+            "the reclaim keeps watching while segment 1 waits for budget"
+        );
+
+        let back_to_one = model
+            .message_arrived(SegmentId(2), generation_two, reservation_two, 0)
+            .expect("arrival on segment 2");
+        assert!(
+            matches!(
+                back_to_one.actions.as_slice(),
+                [StreamConsumerAction::GrantFlow { source, child_generation, .. }]
+                    if source.segment_id() == SegmentId(1) && *child_generation == generation_one
+            ),
+            "rotation returns the permit to segment 1, got {:?}",
+            back_to_one.actions
+        );
+    }
+
+    #[test]
+    fn fixed_budget_without_reclaim_parks_its_only_permit_on_a_segment_that_received_while_a_sibling_opened()
+     {
+        // The #946 order with the reclaim disabled, which also drops the
+        // priority of an opening sibling: segment 1 regains the only permit,
+        // and segment 2 attaches with too little left for a second one and
+        // waits behind a permit that only a further arrival on segment 1
+        // releases.
+        let (mut model, _, generation_two, arrival) =
+            segment_one_receives_while_two_opens(fixed_16_mib().without_idle_permit_reclaim());
+        assert_eq!(
+            granted_to(&arrival, SegmentId(1)).map(|(_, purpose)| purpose),
+            Some(FlowPurpose::Message),
+            "the only eligible child regains the permit, got {arrival:?}"
+        );
+
         let available_before = model.budget.data_available();
         assert!(
             model
@@ -8101,6 +8516,533 @@ mod tests {
             model.segment_phase(SegmentId(1)),
             Some(&SegmentPhase::Flowing)
         );
+    }
+
+    #[test]
+    fn ample_budget_serves_the_last_segment_while_a_sibling_opens() {
+        // A growing budget holds a permit for every assigned segment, so
+        // segment 1 is served again at once: the priority only applies when
+        // the budget could not hold a permit for each opening sibling.
+        let budget = ReceiverBudget::growing_bytes(16 * 1024 * 1024).expect("budget");
+        let (model, _, _, arrival) = segment_one_receives_while_two_opens(budget);
+        assert!(
+            granted_to(&arrival, SegmentId(1)).is_some(),
+            "got {arrival:?}"
+        );
+        assert!(model.idle_reclaim.deferred.is_none());
+    }
+
+    #[test]
+    fn opening_priority_lapses_after_one_reclaim_delay() {
+        // Segment 2 never finishes opening, as when its broker does not
+        // answer: segment 1 waits one configured delay, then is served.
+        let (mut model, generation_one, _, arrival) =
+            segment_one_receives_while_two_opens(fixed_16_mib());
+        assert_eq!(arrival, NO_ACTIONS);
+        let start = Instant::now();
+        let delay = DEFAULT_IDLE_PERMIT_RECLAIM;
+        assert_eq!(model.reclaim_idle_flow(start).expect("reclaim"), NO_ACTIONS);
+        assert_eq!(
+            model
+                .idle_reclaim
+                .deferred
+                .map(|deferred| deferred.segment_id),
+            Some(SegmentId(1))
+        );
+        assert_eq!(
+            model.next_idle_flow_check(start + delay / 2 + Duration::from_millis(1)),
+            Some(start + delay),
+            "the lapse comes before the next periodic check"
+        );
+        assert!(
+            model
+                .reclaim_idle_flow(start + delay.saturating_sub(Duration::from_millis(1)))
+                .expect("reclaim")
+                .is_empty(),
+            "the priority holds for a whole delay"
+        );
+
+        let lapsed = model.reclaim_idle_flow(start + delay).expect("reclaim");
+        assert!(
+            matches!(
+                lapsed.as_slice(),
+                [StreamConsumerAction::GrantFlow { source, child_generation, purpose: FlowPurpose::Message, .. }]
+                    if source.segment_id() == SegmentId(1) && *child_generation == generation_one
+            ),
+            "the lapsed priority serves segment 1, got {lapsed:?}"
+        );
+        assert!(model.idle_reclaim.deferred.is_none());
+        assert_eq!(
+            model.segment_phase(SegmentId(1)),
+            Some(&SegmentPhase::Flowing)
+        );
+    }
+
+    #[test]
+    fn opening_priority_restarts_for_a_new_child_generation() {
+        // A deferral seen for one generation of segment 1 does not carry its
+        // age over to the next one.
+        let (mut model, generation_one, _, _) =
+            segment_one_receives_while_two_opens(fixed_16_mib());
+        let start = Instant::now();
+        assert_eq!(model.reclaim_idle_flow(start).expect("reclaim"), NO_ACTIONS);
+        let stale = ChildGeneration(generation_one.0 + 1_000);
+        model.idle_reclaim.deferred = model.idle_reclaim.deferred.map(|deferred| DeferredGrant {
+            generation: stale,
+            ..deferred
+        });
+        let later = start + DEFAULT_IDLE_PERMIT_RECLAIM;
+        assert_eq!(model.reclaim_idle_flow(later).expect("reclaim"), NO_ACTIONS);
+        assert_eq!(
+            model.idle_reclaim.deferred,
+            Some(DeferredGrant {
+                segment_id: SegmentId(1),
+                generation: generation_one,
+                since: later,
+            })
+        );
+    }
+
+    #[test]
+    fn lapsed_opening_priority_reports_counter_exhaustion() {
+        let (mut model, generation_one, _, _) =
+            segment_one_receives_while_two_opens(fixed_16_mib());
+        let start = Instant::now();
+        assert_eq!(model.reclaim_idle_flow(start).expect("reclaim"), NO_ACTIONS);
+        model
+            .child_mut(SegmentId(1), generation_one)
+            .expect("segment 1")
+            .completion
+            .pre_terminal_reservations = usize::MAX;
+        assert!(matches!(
+            model.reclaim_idle_flow(start + DEFAULT_IDLE_PERMIT_RECLAIM),
+            Err(StreamConsumerModelError::CompletionCounterExhausted {
+                segment_id: SegmentId(1),
+                ..
+            })
+        ));
+    }
+
+    const NO_ACTIONS: [StreamConsumerAction; 0] = [];
+
+    fn model_with_budget(budget: ReceiverBudget) -> StreamConsumerModel {
+        StreamConsumerModel::new(
+            "topic://t/n/x".to_owned(),
+            ConsumerInstanceId(10),
+            ControllerIncarnation(3),
+            OrderingMode::BrokerManaged,
+            split_dag(),
+            budget,
+        )
+        .expect("model")
+    }
+
+    /// Segment 1 delivers one message, still held by the application, and is
+    /// served its next permit before segment 2 is even assigned, so no sibling
+    /// is opening to take it first; segment 2 then attaches with no room left
+    /// and waits for budget. Returns the model, both child generations, and
+    /// the live delivery.
+    fn segment_one_holds_the_permit_segment_two_waits(
+        budget: ReceiverBudget,
+    ) -> (
+        StreamConsumerModel,
+        ChildGeneration,
+        ChildGeneration,
+        DeliveryToken,
+    ) {
+        let mut model = model_with_budget(budget);
+        let opens = model
+            .apply_assignment(assignment(1, &[1]))
+            .expect("assignment");
+        let generation_one = opened_generation(&opens[0]);
+        let first = model
+            .child_opened(SegmentId(1), generation_one)
+            .expect("first child");
+        let (token, regrant) = issue_test_delivery(
+            &mut model,
+            SegmentId(1),
+            generation_one,
+            flow_reservation(&first),
+            0,
+        );
+        assert!(granted_to(&regrant, SegmentId(1)).is_some());
+        let opens = model
+            .apply_assignment(assignment(1, &[1, 2]))
+            .expect("second segment assigned");
+        let generation_two = match opens.as_slice() {
+            [action] => opened_generation(action),
+            other => panic!("expected segment 2 to open, got {other:?}"),
+        };
+        assert_eq!(
+            model
+                .child_opened(SegmentId(2), generation_two)
+                .expect("second child"),
+            NO_ACTIONS
+        );
+        assert_eq!(
+            model.segment_phase(SegmentId(2)),
+            Some(&SegmentPhase::OpenBlocked(FlowBlock::Budget))
+        );
+        (model, generation_one, generation_two, token)
+    }
+
+    /// [`segment_one_holds_the_permit_segment_two_waits`] once the application
+    /// has settled segment 1's message: the permit segment 1 holds is idle.
+    /// Returns the model and both child generations.
+    fn idle_permit_blocking_a_sibling(
+        budget: ReceiverBudget,
+    ) -> (StreamConsumerModel, ChildGeneration, ChildGeneration) {
+        let (mut model, generation_one, generation_two, token) =
+            segment_one_holds_the_permit_segment_two_waits(budget);
+        assert_eq!(model.resolve_delivery(&token).expect("resolve"), NO_ACTIONS);
+        (model, generation_one, generation_two)
+    }
+
+    fn fixed_16_mib() -> ReceiverBudget {
+        ReceiverBudget::bytes(16 * 1024 * 1024).expect("budget")
+    }
+
+    #[test]
+    fn idle_permit_is_reclaimed_for_a_sibling_waiting_for_budget() {
+        // Issue #946, ADR-0164: the permit parked on segment 1 is reclaimed
+        // after the default delay, and the close that returns it hands it to
+        // segment 2 before segment 1 reopens.
+        let (mut model, generation_one, generation_two) =
+            idle_permit_blocking_a_sibling(fixed_16_mib());
+        let delivered = model.delivered_position().clone();
+        assert_eq!(delivered.len(), 1, "segment 1 delivered one message");
+        let start = Instant::now();
+        let delay = DEFAULT_IDLE_PERMIT_RECLAIM;
+        assert_eq!(
+            model.next_idle_flow_check(start),
+            Some(start + delay / 2),
+            "nothing is observed yet, so the next check is half a delay away"
+        );
+
+        assert!(
+            model.reclaim_idle_flow(start).expect("reclaim").is_empty(),
+            "first sighting"
+        );
+        assert_eq!(
+            model.next_idle_flow_check(start + delay / 2 + Duration::from_millis(1)),
+            Some(start + delay),
+            "the observed permit becomes reclaimable before the next periodic check"
+        );
+        assert!(
+            model
+                .reclaim_idle_flow(start + delay.saturating_sub(Duration::from_millis(1)))
+                .expect("reclaim")
+                .is_empty(),
+            "not idle for a whole delay yet"
+        );
+
+        let reclaim = model.reclaim_idle_flow(start + delay).expect("reclaim");
+        assert!(
+            matches!(
+                reclaim.as_slice(),
+                [StreamConsumerAction::CloseChild { source, child_generation, .. }]
+                    if source.segment_id() == SegmentId(1) && *child_generation == generation_one
+            ),
+            "a child with no live delivery closes at once, got {reclaim:?}"
+        );
+        assert_eq!(
+            model.segment_phase(SegmentId(1)),
+            Some(&SegmentPhase::Closing)
+        );
+        assert_eq!(
+            model
+                .status()
+                .pending_ownership
+                .iter()
+                .map(SegmentSource::segment_id)
+                .collect::<Vec<_>>(),
+            [SegmentId(1)],
+            "the segment stays owned and reopens on close"
+        );
+
+        let closed = model
+            .child_closed(SegmentId(1), generation_one)
+            .expect("close confirmed");
+        assert_eq!(
+            model.delivered_position(),
+            &delivered,
+            "the reclaim reopens the same source, so its delivered position survives"
+        );
+        let reopened = match closed.as_slice() {
+            [
+                StreamConsumerAction::OpenChild {
+                    source,
+                    child_generation,
+                    ..
+                },
+                StreamConsumerAction::GrantFlow {
+                    source: granted,
+                    child_generation: granted_generation,
+                    purpose: FlowPurpose::Message,
+                    ..
+                },
+            ] if source.segment_id() == SegmentId(1)
+                && granted.segment_id() == SegmentId(2)
+                && *granted_generation == generation_two =>
+            {
+                *child_generation
+            }
+            other => panic!("expected a reopen and FLOW to segment 2, got {other:?}"),
+        };
+        assert_eq!(
+            model.segment_phase(SegmentId(2)),
+            Some(&SegmentPhase::Flowing)
+        );
+        assert!(
+            model
+                .child_opened(SegmentId(1), reopened)
+                .expect("segment 1 reopened")
+                .is_empty(),
+            "the reopened child waits for the permit it gave up"
+        );
+        assert_eq!(
+            model.segment_phase(SegmentId(1)),
+            Some(&SegmentPhase::OpenBlocked(FlowBlock::Budget))
+        );
+    }
+
+    #[test]
+    fn idle_permit_reclaim_waits_for_live_deliveries_to_settle() {
+        let (mut model, _, _, token) =
+            segment_one_holds_the_permit_segment_two_waits(fixed_16_mib());
+
+        let start = Instant::now();
+        let delay = DEFAULT_IDLE_PERMIT_RECLAIM;
+        assert_eq!(model.reclaim_idle_flow(start).expect("reclaim"), NO_ACTIONS);
+        let reclaim = model.reclaim_idle_flow(start + delay).expect("reclaim");
+        assert!(
+            matches!(
+                reclaim.as_slice(),
+                [StreamConsumerAction::StopFlow { source, .. }]
+                    if source.segment_id() == SegmentId(1)
+            ),
+            "a delivery the application still holds keeps the child draining, got {reclaim:?}"
+        );
+        assert_eq!(
+            model.segment_phase(SegmentId(1)),
+            Some(&SegmentPhase::Draining)
+        );
+        assert!(
+            model
+                .reclaim_idle_flow(start + 10 * delay)
+                .expect("reclaim")
+                .is_empty(),
+            "a draining child is not reclaimed twice"
+        );
+
+        let settled = model.resolve_delivery(&token).expect("resolve delivery");
+        assert!(
+            settled.iter().any(|action| matches!(
+                action,
+                StreamConsumerAction::CloseChild { source, .. }
+                    if source.segment_id() == SegmentId(1)
+            )),
+            "the settled drain closes the child, got {settled:?}"
+        );
+    }
+
+    #[test]
+    fn idle_permit_reclaim_backs_off_until_an_arrival() {
+        let (mut model, generation_one, generation_two) =
+            idle_permit_blocking_a_sibling(fixed_16_mib());
+        let start = Instant::now();
+        let delay = DEFAULT_IDLE_PERMIT_RECLAIM;
+        assert_eq!(model.reclaim_idle_flow(start).expect("reclaim"), NO_ACTIONS);
+        assert_eq!(
+            model
+                .reclaim_idle_flow(start + delay)
+                .expect("reclaim")
+                .len(),
+            1
+        );
+        let closed = model
+            .child_closed(SegmentId(1), generation_one)
+            .expect("close confirmed");
+        let reopened = opened_generation(&closed[0]);
+        let to_two = flow_reservation(&closed[1..]);
+        model
+            .child_opened(SegmentId(1), reopened)
+            .expect("segment 1 reopened");
+
+        // Segment 2 now holds the permit and stays quiet as well: the next
+        // reclaim waits twice as long.
+        let later = start + 2 * delay;
+        assert_eq!(model.reclaim_idle_flow(later).expect("reclaim"), NO_ACTIONS);
+        assert_eq!(
+            model.next_idle_flow_check(later + 3 * delay / 2),
+            Some(later + 2 * delay)
+        );
+        assert_eq!(
+            model.reclaim_idle_flow(later + delay).expect("reclaim"),
+            NO_ACTIONS
+        );
+
+        // An arrival clears the backoff: the permit rotates to segment 1, and
+        // its idleness is judged against the configured delay again.
+        let arrival = model
+            .message_arrived(SegmentId(2), generation_two, to_two, 0)
+            .expect("arrival on segment 2");
+        assert!(granted_to(&arrival.actions, SegmentId(1)).is_some());
+        let after = later + 3 * delay;
+        assert_eq!(model.reclaim_idle_flow(after).expect("reclaim"), NO_ACTIONS);
+        assert_eq!(
+            model.next_idle_flow_check(after + 3 * delay / 4),
+            Some(after + delay)
+        );
+        assert_eq!(
+            model
+                .reclaim_idle_flow(after + delay)
+                .expect("reclaim")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn idle_permit_reclaim_backoff_is_capped_at_eight_delays() {
+        // Two quiet segments hand the one permit back and forth by reclaim:
+        // each reclaim doubles the delay until it reaches eight delays.
+        let (mut model, generation_one, generation_two) =
+            idle_permit_blocking_a_sibling(fixed_16_mib());
+        let delay = DEFAULT_IDLE_PERMIT_RECLAIM;
+        let mut holder = (SegmentId(1), generation_one);
+        let mut waiting = (SegmentId(2), generation_two);
+        let mut now = Instant::now();
+        for _ in 0..5 {
+            assert_eq!(model.reclaim_idle_flow(now).expect("observe"), NO_ACTIONS);
+            now += 8 * delay;
+            let reclaim = model.reclaim_idle_flow(now).expect("reclaim");
+            assert!(
+                matches!(
+                    reclaim.as_slice(),
+                    [StreamConsumerAction::CloseChild { source, .. }]
+                        if source.segment_id() == holder.0
+                ),
+                "got {reclaim:?}"
+            );
+            let closed = model
+                .child_closed(holder.0, holder.1)
+                .expect("close confirmed");
+            assert!(granted_to(&closed, waiting.0).is_some(), "got {closed:?}");
+            let reopened = opened_generation(&closed[0]);
+            assert_eq!(
+                model.child_opened(holder.0, reopened).expect("reopened"),
+                NO_ACTIONS
+            );
+            (holder, waiting) = (waiting, (holder.0, reopened));
+        }
+        assert_eq!(model.idle_reclaim.backoff, MAX_IDLE_PERMIT_RECLAIM_BACKOFF);
+        assert_eq!(model.reclaim_idle_flow(now).expect("observe"), NO_ACTIONS);
+        assert_eq!(
+            model.next_idle_flow_check(now + 4 * delay),
+            Some(now + 4 * delay + delay / 2),
+            "the periodic check comes first while the capped delay runs"
+        );
+        assert_eq!(
+            model.next_idle_flow_check(now + 15 * delay / 2 + delay / 4),
+            Some(now + 8 * delay),
+            "the capped delay is eight configured delays"
+        );
+    }
+
+    #[test]
+    fn idle_permits_are_not_reclaimed_without_a_sibling_waiting_for_budget() {
+        // A growing budget holds a permit for each of the two segments, so a
+        // quiet one keeps its permit however long it waits.
+        let mut model =
+            model_with_budget(ReceiverBudget::growing_bytes(16 * 1024 * 1024).expect("budget"));
+        let opens = model
+            .apply_assignment(assignment(1, &[1, 2]))
+            .expect("assignment");
+        for (segment, open) in [(1, &opens[0]), (2, &opens[1])] {
+            model
+                .child_opened(SegmentId(segment), opened_generation(open))
+                .expect("child opened");
+        }
+        let start = Instant::now();
+        assert_eq!(model.reclaim_idle_flow(start).expect("reclaim"), NO_ACTIONS);
+        assert_eq!(
+            model
+                .reclaim_idle_flow(start + 100 * DEFAULT_IDLE_PERMIT_RECLAIM)
+                .expect("reclaim"),
+            NO_ACTIONS
+        );
+        assert_eq!(
+            model.next_idle_flow_check(start),
+            Some(start + DEFAULT_IDLE_PERMIT_RECLAIM / 2),
+            "nothing stays under observation"
+        );
+    }
+
+    #[test]
+    fn disabled_idle_permit_reclaim_leaves_the_permit_parked() {
+        let budget = fixed_16_mib().without_idle_permit_reclaim();
+        assert_eq!(budget.idle_permit_reclaim(), None);
+        let (mut model, _, _) = idle_permit_blocking_a_sibling(budget);
+        let start = Instant::now();
+        assert_eq!(model.next_idle_flow_check(start), None);
+        assert_eq!(model.reclaim_idle_flow(start).expect("reclaim"), NO_ACTIONS);
+        assert_eq!(
+            model
+                .reclaim_idle_flow(start + 100 * DEFAULT_IDLE_PERMIT_RECLAIM)
+                .expect("reclaim"),
+            NO_ACTIONS
+        );
+        assert_eq!(
+            model.segment_phase(SegmentId(1)),
+            Some(&SegmentPhase::Flowing)
+        );
+    }
+
+    #[test]
+    fn idle_permit_reclaim_delay_is_configurable_with_a_floor() {
+        let budget = fixed_16_mib();
+        assert_eq!(
+            budget.idle_permit_reclaim(),
+            Some(DEFAULT_IDLE_PERMIT_RECLAIM)
+        );
+        assert_eq!(
+            ReceiverBudget::growing_bytes(16 * 1024 * 1024)
+                .expect("budget")
+                .idle_permit_reclaim(),
+            Some(DEFAULT_IDLE_PERMIT_RECLAIM)
+        );
+        assert_eq!(
+            budget
+                .with_idle_permit_reclaim(Duration::ZERO)
+                .idle_permit_reclaim(),
+            Some(MIN_IDLE_PERMIT_RECLAIM)
+        );
+        let delay = Duration::from_secs(5);
+        let (mut model, generation_one, _) =
+            idle_permit_blocking_a_sibling(budget.with_idle_permit_reclaim(delay));
+        let start = Instant::now();
+        assert_eq!(model.reclaim_idle_flow(start).expect("reclaim"), NO_ACTIONS);
+        assert_eq!(
+            model
+                .reclaim_idle_flow(start + DEFAULT_IDLE_PERMIT_RECLAIM)
+                .expect("reclaim"),
+            NO_ACTIONS
+        );
+        assert!(matches!(
+            model.reclaim_idle_flow(start + delay).expect("reclaim").as_slice(),
+            [StreamConsumerAction::CloseChild { child_generation, .. }]
+                if *child_generation == generation_one
+        ));
+    }
+
+    #[test]
+    fn closed_aggregate_needs_no_idle_permit_check() {
+        let mut model = model_with_budget(fixed_16_mib());
+        let start = Instant::now();
+        assert_eq!(model.close().expect("close"), NO_ACTIONS);
+        assert_eq!(model.next_idle_flow_check(start), None);
+        assert_eq!(model.reclaim_idle_flow(start).expect("reclaim"), NO_ACTIONS);
     }
 
     #[test]

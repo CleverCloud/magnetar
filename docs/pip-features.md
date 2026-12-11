@@ -774,10 +774,19 @@ Budget exhaustion stops new FLOW or returns a typed resource failure.
 It never marks an ordering predecessor complete, and cleanup retains its independent 64 KiB reserve.
 
 Each granted FLOW permit is charged `MAX_FRAME_SIZE` and Pulsar cannot take a granted permit back, so a permit stays charged until a frame arrives on its segment, the segment ends, is sought or closes.
-A fixed budget that holds fewer permits than there are assigned segments therefore lets a permit granted to a segment without traffic keep every busier segment from receiving until the idle one gets a message, and neither an event nor an error reports it.
-After every arrival the arbiter hands the freed capacity to the next eligible segment in turn, so with one permit a busy segment delivers one message per message that reaches each of its siblings.
-An explicit budget that must not stall holds one permit per assigned segment: `13,697,160 + (n − 1) × 5,242,880` bytes is the smallest that does for `n` segments, and it leaves no room for retained messages, so a segment gets its next permit only after its previous message was acknowledged; add room for the messages you keep in flight.
-A draining child that waits for a flow drain pins its permit in the same way until it receives a frame.
+After every arrival the arbiter hands the freed capacity to the next eligible segment in turn.
+A fixed budget that holds fewer permits than there are assigned segments therefore lets a permit granted to a segment without traffic keep every busier segment waiting in `OpenBlocked(Budget)`.
+Two rules keep such a budget live ([ADR-0164](../specs/adr/0164-reclaim-idle-flow-permits-and-prioritise-opening-siblings.md), issue #946):
+
+- **Idle-permit reclaim.** A permit that sat unused for `DEFAULT_IDLE_PERMIT_RECLAIM` (1 s) while a sibling waited for budget is reclaimed: its child drains, closes once the application has settled every delivery from it, and reopens on the same segment, and the close returns the permit to the waiting sibling.
+  The delay doubles after each reclaim that no arrival followed, up to eight times, and any arrival resets it.
+  `ReceiverBudget::with_idle_permit_reclaim(delay)` changes the delay (10 ms at least), and `without_idle_permit_reclaim()` turns both rules off.
+- **Opening priority.** The arbiter does not hand the permit back to the segment it served last while a sibling is still opening and the budget could not hold a permit for both, so the sibling takes it as soon as it attaches; the priority lapses after one reclaim delay, so a sibling whose broker does not answer holds its neighbour back for one delay at most.
+
+Neither rule can take a permit from a child whose deliveries the application still holds: an application that keeps a message unacknowledged while it waits for a message from a sibling without a permit still stalls until it settles that message.
+On one permit, a busy segment next to an idle one delivers about one message per reclaim delay, because each arrival rotates the permit to the idle sibling and only the reclaim brings it back.
+An explicit budget that must neither stall nor wait on the reclaim holds one permit per assigned segment: `13,697,160 + (n − 1) × 5,242,880` bytes is the smallest that does for `n` segments, and it leaves no room for retained messages, so a segment gets its next permit only after its previous message was acknowledged; add room for the messages you keep in flight.
+A draining child that waits for a flow drain pins its permit until it receives a frame.
 
 Chunked messages (PIP-37) are reassembled per child, with one chain per chunk `uuid`, because the chunks of several producers interleave on one segment.
 A child holds at most `MAX_PENDING_CHUNK_CHAINS` chains at once (10, the ordinary consumer's `max_pending_chunked_message` default); opening an eleventh is a malformed delivery and requests resynchronization.
