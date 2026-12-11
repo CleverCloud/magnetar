@@ -3126,22 +3126,11 @@ impl StreamConsumerInner {
         if failed {
             self.notify.notify_waiters();
         }
+        // `StopFlow` / `CloseChild` reclaim an idle permit for a sibling waiting
+        // for budget; `GrantFlow` serves a segment that a sibling still opening
+        // held back for one delay.
         for action in &actions {
-            if let magnetar_proto::StreamConsumerAction::StopFlow { source, .. }
-            | magnetar_proto::StreamConsumerAction::CloseChild { source, .. } = action
-            {
-                tracing::debug!(
-                    topic = %self.topic,
-                    segment_id = source.segment_id().0,
-                    "reclaiming an idle FLOW permit for a sibling waiting for budget"
-                );
-            } else if let magnetar_proto::StreamConsumerAction::GrantFlow { source, .. } = action {
-                tracing::debug!(
-                    topic = %self.topic,
-                    segment_id = source.segment_id().0,
-                    "serving a segment that a sibling still opening held back for one delay"
-                );
-            }
+            tracing::debug!(topic = %self.topic, ?action, "acting on an idle FLOW check");
         }
         self.spawn_actions(actions);
     }
@@ -11123,6 +11112,17 @@ mod tests {
         ));
     }
 
+    /// Run `check` under a subscriber that enables every event and discards
+    /// the output, so the idle-check log's fields are evaluated as in a
+    /// deployment that records them.
+    fn logging_every_event(check: impl FnOnce()) {
+        let log_every_event = tracing_subscriber::fmt()
+            .with_max_level(tracing_subscriber::filter::LevelFilter::TRACE)
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::with_default(log_every_event, check);
+    }
+
     /// Two active sibling segments on one split DAG, both assigned.
     fn two_segment_fixture() -> (
         magnetar_proto::DagSnapshot,
@@ -11277,7 +11277,7 @@ mod tests {
             "the first check only observes the idle permit"
         );
         tokio::time::sleep(delay * 2).await;
-        inner.reclaim_idle_flow();
+        logging_every_event(|| inner.reclaim_idle_flow());
         let state = inner.state.lock();
         assert_eq!(
             state.model.segment_phase(magnetar_proto::SegmentId(1)),
@@ -11363,7 +11363,7 @@ mod tests {
         .await
         .expect("the lapse is due within one delay");
         tokio::time::sleep(delay * 2).await;
-        inner.reclaim_idle_flow();
+        logging_every_event(|| inner.reclaim_idle_flow());
         // Segment 1 now flows and segment 2 is still opening: nothing waits
         // for budget, so the next check has nothing to observe.
         inner.reclaim_idle_flow();
