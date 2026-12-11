@@ -8042,6 +8042,68 @@ mod tests {
     }
 
     #[test]
+    fn fixed_budget_parks_its_only_permit_on_a_segment_that_received_while_a_sibling_opened() {
+        // Issue #946: a fixed 16 MiB budget holds one FLOW permit (data limit
+        // 16,711,680 minus the 8,388,744-byte authority headroom leaves
+        // 8,322,936 bytes, one permit costs 5,242,880). When segment 1 receives
+        // while segment 2 is still opening, the arbiter hands the permit back
+        // to segment 1, the only eligible child. Segment 2 then attaches with
+        // no room left and waits behind a permit that only a further arrival
+        // on segment 1 releases: the residual ADR-0141 leaves to explicit
+        // budgets.
+        let mut model = StreamConsumerModel::new(
+            "topic://t/n/x".to_owned(),
+            ConsumerInstanceId(10),
+            ControllerIncarnation(3),
+            OrderingMode::BrokerManaged,
+            split_dag(),
+            ReceiverBudget::bytes(16 * 1024 * 1024).expect("budget"),
+        )
+        .expect("model");
+        let opens = model
+            .apply_assignment(assignment(1, &[1, 2]))
+            .expect("assignment");
+        let generation_one = opened_generation(&opens[0]);
+        let generation_two = opened_generation(&opens[1]);
+        let first = model
+            .child_opened(SegmentId(1), generation_one)
+            .expect("first child");
+
+        // Segment 2 is still opening when segment 1's message arrives.
+        let arrival = model
+            .message_arrived(SegmentId(1), generation_one, flow_reservation(&first), 0)
+            .expect("arrival on segment 1");
+        assert_eq!(
+            granted_to(&arrival.actions, SegmentId(1)).map(|(_, purpose)| purpose),
+            Some(FlowPurpose::Message),
+            "the only eligible child regains the permit, got {:?}",
+            arrival.actions
+        );
+
+        // Segment 2 attaches with too little left for a second permit.
+        let available_before = model.budget.data_available();
+        assert!(
+            model
+                .child_opened(SegmentId(2), generation_two)
+                .expect("second child")
+                .is_empty(),
+            "no FLOW reaches segment 2"
+        );
+        assert!(
+            available_before < MAX_FRAME_SIZE + RECEIVER_BUDGET_AUTHORITY_HEADROOM,
+            "the budget cannot hold a second permit: {available_before} bytes available"
+        );
+        assert_eq!(
+            model.segment_phase(SegmentId(2)),
+            Some(&SegmentPhase::OpenBlocked(FlowBlock::Budget))
+        );
+        assert_eq!(
+            model.segment_phase(SegmentId(1)),
+            Some(&SegmentPhase::Flowing)
+        );
+    }
+
+    #[test]
     fn growing_budget_holds_a_flow_permit_for_every_assigned_segment() {
         // The fixed budget of `freed_capacity_rotates_fairly_across_eligible_children`
         // holds one permit, so a busy segment hands it to an idle sibling after
