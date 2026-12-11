@@ -6,8 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-11
+
 ### Upgrading from 2.3
 
+- The changes below alter public API (a new `PulsarError` variant, the Moonpool 0.9 provider bound, the Rust 1.98 floor), so this release is a minor bump, as 2.3.0 was.
 - The façade's `PulsarError` gains a `Broker { code, message }` variant.
   An exhaustive `match` on it needs a new arm.
 - `PartitionedProducer::send` / `close` / `flush`, `PulsarClient::partitions_for_topic`, `PartitionedProducerBuilder::create`, `PartitionedConsumerBuilder::subscribe`, `ProducerBuilder::create` and `ConsumerBuilder::subscribe` no longer turn an engine error into a stringified `PulsarError::Other`.
@@ -33,6 +36,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   A caller using `client.partitioned_producer(topic)` or `client.partitioned_consumer(topic)` directly can now tell a transient refusal (`ServiceNotReady`, `TooManyRequests`) from a permanent one (`TopicNotFound`, `AuthorizationError`, `TopicTerminatedError`) without parsing a message.
   `PulsarError::server_error_code()` and `server_error()` read the code from every shape on either engine; pass it to `magnetar::proto::is_retryable_broker_error` for the client's own per-operation classification.
   `PulsarError::from_engine_error` (and, with the `moonpool` feature, `from_moonpool`) lifts a runtime error the same way.
+
+### Fixed
+
+- **A scalable-topic `StreamConsumer` on a fixed receive budget no longer parks a segment forever when the budget holds fewer FLOW permits than there are assigned segments** ([#946](https://github.com/CleverCloud/magnetar/issues/946), [ADR-0164](specs/adr/0164-reclaim-idle-flow-permits-and-prioritise-opening-siblings.md)).
+  With an explicit `ReceiverBudget::bytes(16 MiB)` (one permit) over two segments, the only permit could go back to the segment that had just received while its sibling was still opening, and the sibling waited in `OpenBlocked(Budget)` with no event and no error.
+  A permit left unused for the reclaim delay (1 s by default, backing off up to eight-fold while nothing arrives) while a sibling waits for budget is now reclaimed: its segment drains, closes once its deliveries settle, and reopens at the same position, handing the permit to the waiting sibling.
+  A sibling still opening also takes the next permit before the segment served last, for at most one reclaim delay.
+  `ReceiverBudget::with_idle_permit_reclaim(delay)` changes the delay (floor 10 ms) and `without_idle_permit_reclaim()` turns both rules off; the default growing budget holds a permit per segment, so neither rule fires on it.
+  A holder whose deliveries the application keeps unsettled still blocks a sibling without a permit until it settles them.
 
 ## [2.3.0] - 2026-12-10
 
@@ -1598,7 +1610,8 @@ See the [parity matrix](README.md#java-client-parity-matrix) for the per-feature
 - Exposed `tls_allow_insecure_connection` and `tls_hostname_verification_enable` for Java parity, and cleared cargo-audit advisories (`time` 0.3.45 CVE, `rustls-pemfile` unmaintained).
   (2a9fafb, abc7aad)
 
-[Unreleased]: https://github.com/CleverCloud/magnetar/compare/v2.3.0...HEAD
+[Unreleased]: https://github.com/CleverCloud/magnetar/compare/v2.4.0...HEAD
+[2.4.0]: https://github.com/CleverCloud/magnetar/releases/tag/v2.4.0
 [2.3.0]: https://github.com/CleverCloud/magnetar/releases/tag/v2.3.0
 [2.2.1]: https://github.com/CleverCloud/magnetar/releases/tag/v2.2.1
 [2.2.0]: https://github.com/CleverCloud/magnetar/releases/tag/v2.2.0
