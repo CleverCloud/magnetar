@@ -68,8 +68,22 @@ fn outgoing(payload: &'static [u8]) -> OutgoingMessage {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn producer_send_does_not_take_global_connection_lock() {
+/// Backstop for [`producer_send_does_not_take_global_connection_lock`]: how
+/// long the send may stay unfinished while the test holds the global mutex. It
+/// fires only on a regression, when the send waits for that mutex; a passing
+/// run sees the send finish while the mutex is still held, however late either
+/// thread is scheduled.
+const SEND_BACKSTOP: Duration = Duration::from_mins(1);
+
+/// While the test thread holds the global `ConnectionShared.inner` mutex, a
+/// `ProducerSlot::queue_send` on another thread completes. The mutex stays
+/// held until the send has finished, so a send that took it could only finish
+/// after the release, and the verdict does not depend on how long either thread
+/// waits to be scheduled. Issues #952 and #954: the former version held the
+/// mutex for a fixed 50 ms from a blocking task and asserted the window was
+/// still open after the send, which a loaded runner let lapse.
+#[test]
+fn producer_send_does_not_take_global_connection_lock() {
     let shared = handshake_complete_shared();
     let handle_a = shared.inner.lock().create_producer(CreateProducerRequest {
         topic: "persistent://public/default/parallel-a".to_owned(),
@@ -77,39 +91,28 @@ async fn producer_send_does_not_take_global_connection_lock() {
     });
     let slot_a = producer_slot_for(&shared, handle_a);
 
-    let hold_dur = Duration::from_millis(50);
-    let blocked = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let blocked_clone = blocked.clone();
-    let shared_for_holder = shared.clone();
-    let holder = tokio::task::spawn_blocking(move || {
-        let _guard = shared_for_holder.inner.lock();
-        std::thread::sleep(hold_dur);
-        blocked_clone.store(false, std::sync::atomic::Ordering::Release);
+    // The hot path queues the send through the per-slot mutex alone.
+    // Pre-Phase-3 it would block on `shared.inner.lock()` until `guard` drops.
+    let guard = shared.inner.lock();
+    let sender = std::thread::spawn(move || {
+        slot_a.queue_send(outgoing(b"parallel"), 1_700_000_000_000, Instant::now())
     });
+    let held_since = Instant::now();
+    while !sender.is_finished() {
+        assert!(
+            held_since.elapsed() < SEND_BACKSTOP,
+            "Phase 3 contract: the per-slot send must complete while the global connection \
+             mutex is held, but it is still waiting after {SEND_BACKSTOP:?}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(guard);
 
-    tokio::time::sleep(Duration::from_millis(5)).await;
-    assert!(
-        blocked.load(std::sync::atomic::Ordering::Acquire),
-        "holder must still be in its lock-hold window"
-    );
-
-    let send_started = Instant::now();
-    let seq = slot_a
-        .queue_send(outgoing(b"parallel"), 1_700_000_000_000, Instant::now())
+    let seq = sender
+        .join()
+        .expect("send thread panicked")
         .expect("send accepted");
-    let send_elapsed = send_started.elapsed();
     assert_eq!(seq.0, 0, "first send on slot_a is seq-id 0");
-    assert!(
-        send_elapsed < hold_dur,
-        "Phase 3 contract: per-slot send must complete WITHOUT waiting for the global lock \
-         (elapsed: {send_elapsed:?}, holder window: {hold_dur:?})"
-    );
-    assert!(
-        blocked.load(std::sync::atomic::Ordering::Acquire),
-        "global-lock holder is still active — proves the send didn't go through `inner`"
-    );
-
-    holder.await.expect("holder task panicked");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

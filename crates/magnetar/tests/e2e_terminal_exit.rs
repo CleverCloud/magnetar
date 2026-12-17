@@ -27,6 +27,11 @@
 //! The client uses the default builder — `enable_reconnect` is NOT called, so
 //! the supervisor is `None` and the driver takes the plain terminal-exit path.
 //!
+//! The racing tests (ADR-0165, issue #953) start a burst of subscribes a few
+//! milliseconds apart across the kill, on both engines, and require each of
+//! them to resolve promptly: one whose lookup was admitted after the driver's
+//! terminal sweep used to wait out its operation timeout.
+//!
 //! Runs as a regular test under `cargo test` (ADR-0046, no `#[ignore]`, no
 //! feature gate). Requires Docker + a reachable `apachepulsar/pulsar` image.
 
@@ -35,6 +40,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::container::Container;
+use futures_util::future::join_all;
 use magnetar::proto::pb::command_subscribe::{InitialPosition, SubType};
 use magnetar::{OutgoingMessage, PulsarClient};
 use tokio::net::{TcpListener, TcpStream};
@@ -212,5 +218,173 @@ async fn e2e_plain_client_in_flight_op_fails_fast_on_outage()
         send_after.ok(),
     );
 
+    Ok(())
+}
+
+/// Subscribes launched around the outage by each racing test.
+const RACERS: u32 = 16;
+/// Spacing between two racers' starts: with the outage at [`RACE_KILL_AT`],
+/// the first racers run while the gate is live and the last ones after it died.
+const RACE_STAGGER: Duration = Duration::from_millis(3);
+/// When the racing tests kill the gate, counted from the first racer's start.
+const RACE_KILL_AT: Duration = Duration::from_millis(20);
+/// Operation timeout of the racing clients. Before ADR-0165 a subscribe whose
+/// lookup was admitted behind the driver's terminal sweep waited out this
+/// deadline (issue #953). It sits far above [`RACE_BOUND`], so such a wait
+/// fails the test instead of passing late.
+const RACE_OPERATION_TIMEOUT: Duration = Duration::from_mins(2);
+/// How long every racing subscribe may take to resolve. Each one either
+/// completes before the outage or fails with a terminal error once its
+/// connection is gone; none may wait for its operation deadline.
+const RACE_BOUND: Duration = Duration::from_secs(20);
+
+/// Assert the outcome of a race: every subscribe resolved within
+/// [`RACE_BOUND`], and at least one failed, so the outage really happened while
+/// subscribes were in flight.
+fn assert_race_resolved<T, E: std::fmt::Debug>(
+    results: &[Result<Result<T, E>, tokio::time::error::Elapsed>],
+) {
+    for (racer, result) in results.iter().enumerate() {
+        assert!(
+            result.is_ok(),
+            "racing subscribe #{racer} did not resolve within {RACE_BOUND:?} of the outage: it \
+             waited for its {RACE_OPERATION_TIMEOUT:?} operation timeout instead of failing fast \
+             (ADR-0165)",
+        );
+    }
+    assert!(
+        results.iter().any(|result| matches!(result, Ok(Err(_)))),
+        "the subscribes issued after the outage must fail, so at least one racer must have \
+         raced it",
+    );
+}
+
+/// ADR-0165 (issue #953): subscribes issued around an outage of a plain
+/// connection all resolve promptly. The plain driver answers what is pending
+/// when it exits and only then latches `no_driver`, so a subscribe can admit
+/// its lookup between the two; before ADR-0165 that lookup waited out the
+/// operation timeout. The racers start a few milliseconds apart across the
+/// kill so that some are mid-lookup when the driver exits. The window is too
+/// narrow to hit on every run: the proto and engine tests pin it
+/// deterministically, this test pins the contract against a real broker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_client_subscribes_racing_an_outage_fail_fast()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (broker_host, broker_port, _container) = start_pulsar().await?;
+    let gate = spawn_kill_gate(broker_host, broker_port).await?;
+    let client = tokio::time::timeout(
+        Duration::from_secs(40),
+        PulsarClient::builder()
+            .service_url(format!("pulsar://{}", gate.host_port))
+            .operation_timeout(RACE_OPERATION_TIMEOUT)
+            .build(),
+    )
+    .await
+    .expect("client build must not exceed the test guard")
+    .expect("plain client must connect through the live gate");
+
+    let suffix = Uuid::new_v4().simple().to_string();
+    let subscription = format!("magnetar-e2e-terminal-race-{suffix}");
+    // Healthy warm-up: one subscribe proves the spliced path is live.
+    client
+        .consumer(format!(
+            "persistent://public/default/magnetar-e2e-terminal-race-{suffix}-warm"
+        ))
+        .subscription(&subscription)
+        .subscribe()
+        .await?;
+
+    let client = &client;
+    let subscription = subscription.as_str();
+    let suffix = suffix.as_str();
+    let racers = (0..RACERS).map(|racer| async move {
+        tokio::time::sleep(RACE_STAGGER * racer).await;
+        tokio::time::timeout(
+            RACE_BOUND,
+            client
+                .consumer(format!(
+                    "persistent://public/default/magnetar-e2e-terminal-race-{suffix}-{racer}"
+                ))
+                .subscription(subscription)
+                .subscribe(),
+        )
+        .await
+    });
+    let kill = async {
+        tokio::time::sleep(RACE_KILL_AT).await;
+        gate.kill();
+    };
+    let (results, ()) = tokio::join!(join_all(racers), kill);
+    assert_race_resolved(&results);
+    Ok(())
+}
+
+/// The Moonpool engine's twin of
+/// [`e2e_plain_client_subscribes_racing_an_outage_fail_fast`], through its
+/// runtime client. `connect_plain_supervised` with no supervisor configured
+/// keeps the plain terminal exit and adds the connection pool, which the
+/// broker's proxied lookup answers through the gate need; `connect_plain` has
+/// no pool and refuses them.
+#[cfg(feature = "moonpool")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_client_subscribes_racing_an_outage_fail_fast_moonpool()
+-> Result<(), Box<dyn std::error::Error>> {
+    use magnetar::proto::{ConnectionConfig, SubscribeRequest};
+    use magnetar::runtime_moonpool::{Client, MoonpoolEngine};
+    use moonpool_core::TokioProviders;
+
+    let (broker_host, broker_port, _container) = start_pulsar().await?;
+    let gate = spawn_kill_gate(broker_host, broker_port).await?;
+    let client = tokio::time::timeout(
+        Duration::from_secs(40),
+        Client::connect_plain_supervised(
+            &MoonpoolEngine::new(TokioProviders::new()),
+            &gate.host_port,
+            ConnectionConfig {
+                operation_timeout: RACE_OPERATION_TIMEOUT,
+                ..Default::default()
+            },
+            None,
+            None,
+        ),
+    )
+    .await
+    .expect("client connect must not exceed the test guard")
+    .expect("plain client must connect through the live gate");
+
+    let suffix = Uuid::new_v4().simple().to_string();
+    let request = |topic: String| SubscribeRequest {
+        topic,
+        subscription: format!("magnetar-e2e-terminal-race-{suffix}"),
+        receiver_queue_size: 16,
+        durable: true,
+        ..Default::default()
+    };
+    // Healthy warm-up: one subscribe proves the spliced path is live.
+    client
+        .subscribe(request(format!(
+            "persistent://public/default/magnetar-e2e-terminal-race-{suffix}-warm"
+        )))
+        .await?;
+
+    let client = &client;
+    let request = &request;
+    let suffix = suffix.as_str();
+    let racers = (0..RACERS).map(|racer| async move {
+        tokio::time::sleep(RACE_STAGGER * racer).await;
+        tokio::time::timeout(
+            RACE_BOUND,
+            client.subscribe(request(format!(
+                "persistent://public/default/magnetar-e2e-terminal-race-{suffix}-{racer}"
+            ))),
+        )
+        .await
+    });
+    let kill = async {
+        tokio::time::sleep(RACE_KILL_AT).await;
+        gate.kill();
+    };
+    let (results, ()) = tokio::join!(join_all(racers), kill);
+    assert_race_resolved(&results);
     Ok(())
 }
