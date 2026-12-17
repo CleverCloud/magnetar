@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.4.1] - 2026-12-17
+
+### Fixed
+
+- On both Tokio and Moonpool, a request racing with the shutdown of a plain connection now receives the terminal connection error immediately.
+  Previously, a request registered just after the driver had failed pending operations could wait until its operation timeout, for example during topic lookup when subscribing ([#953](https://github.com/CleverCloud/magnetar/issues/953), [#955](https://github.com/CleverCloud/magnetar/pull/955)).
+
 ## [2.4.0] - 2026-12-11
 
 ### Upgrading from 2.3
@@ -1610,7 +1617,8 @@ See the [parity matrix](README.md#java-client-parity-matrix) for the per-feature
 - Exposed `tls_allow_insecure_connection` and `tls_hostname_verification_enable` for Java parity, and cleared cargo-audit advisories (`time` 0.3.45 CVE, `rustls-pemfile` unmaintained).
   (2a9fafb, abc7aad)
 
-[Unreleased]: https://github.com/CleverCloud/magnetar/compare/v2.4.0...HEAD
+[Unreleased]: https://github.com/CleverCloud/magnetar/compare/v2.4.1...HEAD
+[2.4.1]: https://github.com/CleverCloud/magnetar/releases/tag/v2.4.1
 [2.4.0]: https://github.com/CleverCloud/magnetar/releases/tag/v2.4.0
 [2.3.0]: https://github.com/CleverCloud/magnetar/releases/tag/v2.3.0
 [2.2.1]: https://github.com/CleverCloud/magnetar/releases/tag/v2.2.1
