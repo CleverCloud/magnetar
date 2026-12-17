@@ -1,6 +1,6 @@
 # ADR-0059 — Terminal-state fast-fail for NEW operations + no-driver signal
 
-- **Status**: Accepted (amended by [ADR-0129](0129-bound-and-fast-fail-pip-31-transaction-requests.md), entry-point guard list)
+- **Status**: Accepted (amended by [ADR-0129](0129-bound-and-fast-fail-pip-31-transaction-requests.md), entry-point guard list; by [ADR-0165](0165-resolve-a-request-parked-behind-the-terminal-sweep.md), requests admitted behind the terminal sweep)
 - **Date**: 2026-06-09
 - **Decider**: Florentin Dubois
 - **Tags**: reconnect, resilience, runtime, sans-io
@@ -8,6 +8,10 @@
 > **Amendment (2026-11-19, [ADR-0129](0129-bound-and-fast-fail-pip-31-transaction-requests.md)).** The entry-point guard of § 3 also runs in front of the PIP-31 requests: `new_txn`, `add_partition_to_txn`, `add_subscription_to_txn`, `end_txn`, the coordinator `TcClientConnect` handshake and the scalable-topic `add_subscription_to_txn` return `ClientError::PeerClosed` before they register a pending request.
 > Those requests registered pending ops with no check, so a commit on a terminal connection waited forever.
 > Everything else in this ADR stays in force.
+
+> **Amendment (2026-12-17, [ADR-0165](0165-resolve-a-request-parked-behind-the-terminal-sweep.md)).** The latch of § 2 is set after `fail_all_pending` and the guard of § 3 runs before the admission, so a request can still be admitted behind the sweep with no driver left to answer it (issue #953).
+> `Connection::register_waker` now records the sweep's `OpOutcome::Terminal` for a request whose waiter parks after the sweep, so it fails with `PeerClosed` at once instead of waiting out its operation timeout.
+> The guards and the latch are unchanged.
 
 ## Context
 

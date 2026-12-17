@@ -2566,7 +2566,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use bytes::BytesMut;
-    use magnetar_proto::{ConnectionConfig, encode_command, pb};
+    use magnetar_proto::{ConnectionConfig, SubscribeRequest, encode_command, pb};
     use moonpool_core::TokioProviders;
 
     use super::{
@@ -3151,6 +3151,40 @@ mod tests {
         assert_eq!(
             cached.await.expect("second broker transaction"),
             magnetar_proto::TxnId::new(0, 8)
+        );
+    }
+
+    /// ADR-0165 (issue #953): the plain driver's terminal exit runs
+    /// `fail_all_pending` and only then latches `no_driver`. A subscribe issued
+    /// between the two passes the entry guard and admits its lookup behind the
+    /// sweep, on a connection no driver will answer. It must fail with
+    /// `PeerClosed` at once, not wait out the operation timeout. Paused time
+    /// makes a regression deterministic: the deadline then fires at once and
+    /// the error reads "topic lookup exceeded operation_timeout".
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn subscribe_admitted_behind_the_terminal_sweep_fails_fast() {
+        let client = ordinary_subscription_client_for_test();
+        {
+            let mut conn = client.shared().inner.lock();
+            conn.mark_disconnected();
+            conn.fail_all_pending("peer closed");
+        }
+        assert!(
+            !client.shared().is_no_driver(),
+            "the driver has not latched no_driver yet"
+        );
+        let result = client
+            .subscribe(SubscribeRequest {
+                topic: "persistent://public/default/behind-the-sweep".to_owned(),
+                subscription: "behind-the-sweep".to_owned(),
+                ..Default::default()
+            })
+            .await;
+        let error = result.err();
+        assert!(
+            matches!(error, Some(ClientError::PeerClosed)),
+            "a subscribe admitted behind the terminal sweep must fail fast with PeerClosed, \
+             got {error:?}"
         );
     }
 

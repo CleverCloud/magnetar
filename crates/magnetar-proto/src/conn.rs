@@ -6549,9 +6549,25 @@ impl Connection {
     }
 
     /// Register a waker for a pending op. The waker will be woken when an outcome lands.
+    ///
+    /// A request whose waiter parks after [`Self::fail_all_pending`] has run gets that
+    /// sweep's [`OpOutcome::Terminal`] here, and the waker is woken at once (ADR-0165).
+    /// The sweep answered every request pending when it ran, and no driver is left to
+    /// answer one admitted after it: such a request was admitted between the sweep and the
+    /// engine's `no_driver` latch, or between an entry guard and its admission, and would
+    /// otherwise wait out its operation deadline.
     pub fn register_waker(&mut self, key: PendingOpKey, waker: Waker) {
         if let Some(_outcome) = self.outcomes.get(&key) {
             // Wake immediately if outcome is already present.
+            waker.wake();
+            return;
+        }
+        if let PendingOpKey::Request(request_id) = key
+            && let Some(reason) = self.terminal_admission_reason.clone()
+        {
+            self.pending_requests.remove(&request_id);
+            self.outcomes
+                .insert(key, OpOutcome::Terminal { key, reason });
             waker.wake();
             return;
         }
@@ -12218,6 +12234,87 @@ mod conn_state_tests {
 
         // (6) Idempotent: a second call (e.g. a later `close()`) must not panic.
         conn.fail_all_pending("peer closed");
+    }
+
+    /// ADR-0165: a request admitted AFTER `fail_all_pending` ran must not park.
+    /// The engine latches `no_driver` only after the sweep, and its entry guard
+    /// runs before the admission, so a lookup can still be admitted behind the
+    /// sweep. No driver is left to answer it: its waiter gets the sweep's
+    /// `Terminal` outcome the moment it registers and is woken at once, and the
+    /// late request leaves no pending entry behind. A request admitted BEFORE
+    /// the sweep keeps parking until the sweep answers it.
+    #[test]
+    fn request_parked_after_terminal_sweep_resolves_terminal() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Wake, Waker};
+
+        struct CountingWake(AtomicUsize);
+        impl Wake for CountingWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let mut conn = Connection::new(
+            ConnectionConfig::default(),
+            std::sync::Arc::new(std::time::SystemTime::now),
+        );
+        conn.begin_handshake().expect("handshake");
+        conn.handle_bytes(Instant::now(), &handshake_response_bytes())
+            .expect("handle handshake");
+        let counter = Arc::new(CountingWake(AtomicUsize::new(0)));
+        let waker: Waker = Arc::clone(&counter).into();
+
+        // Before the sweep a parked request waits for its reply.
+        let early = PendingOpKey::Request(conn.lookup("persistent://public/default/early", false));
+        conn.register_waker(early, waker.clone());
+        assert!(conn.take_outcome(early).is_none(), "a live request parks");
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+
+        conn.mark_disconnected();
+        conn.fail_all_pending("peer closed");
+        assert!(
+            matches!(conn.take_outcome(early), Some(OpOutcome::Terminal { .. })),
+            "the sweep answers the request pending when it runs"
+        );
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+
+        // Behind the sweep: a lookup and a partitioned-metadata request.
+        let late = [
+            conn.lookup("persistent://public/default/late", false),
+            conn.get_partitioned_topic_metadata("persistent://public/default/late"),
+        ];
+        for request_id in late {
+            let key = PendingOpKey::Request(request_id);
+            assert!(
+                conn.has_pending_request_for_test(request_id),
+                "the admission itself is unchanged"
+            );
+            assert!(conn.take_outcome(key).is_none());
+            conn.register_waker(key, waker.clone());
+            assert!(
+                !conn.has_pending_request_for_test(request_id),
+                "the late request leaves no pending entry behind"
+            );
+            assert!(
+                matches!(
+                    conn.take_outcome(key),
+                    Some(OpOutcome::Terminal { key: k, reason })
+                        if k == key && reason == "peer closed"
+                ),
+                "a waiter parked behind the sweep gets the sweep's Terminal outcome"
+            );
+        }
+        assert_eq!(
+            counter.0.load(Ordering::SeqCst),
+            3,
+            "each late waiter is woken once, when it registers"
+        );
+        assert_eq!(conn.pending_waker_count(), 0, "no waker is left parked");
     }
 
     /// ADR-0059: `fail_all_pending` must ALSO mark every
