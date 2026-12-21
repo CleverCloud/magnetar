@@ -36,7 +36,7 @@
 //! feature gate). Requires Docker + a reachable `apachepulsar/pulsar` image.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::container::Container;
@@ -386,5 +386,161 @@ async fn e2e_plain_client_subscribes_racing_an_outage_fail_fast_moonpool()
     };
     let (results, ()) = tokio::join!(join_all(racers), kill);
     assert_race_resolved(&results);
+    Ok(())
+}
+
+/// Errors the send races collect after the outage before they stop.
+const SEND_RACE_ERRORS: usize = 32;
+/// Sends the producer completes before the send races kill the gate, so the
+/// outage lands on a live path, while a later send is in flight.
+const SEND_RACE_WARM: usize = 3;
+
+/// Kill the gate once the producer has completed [`SEND_RACE_WARM`] sends: a
+/// fixed delay is not enough, a single receipt can take longer than
+/// [`RACE_KILL_AT`] on a cold broker.
+async fn kill_after_warm_sends(gate: &KillGate, sent: &AtomicUsize) {
+    while sent.load(Ordering::SeqCst) < SEND_RACE_WARM {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    gate.kill();
+}
+
+/// Assert the outcome of a send race: every send issued after the outage, the
+/// in-flight one and those issued right behind it alike, failed with
+/// `PeerClosed`.
+fn assert_sends_peer_closed<E: std::fmt::Debug>(errors: &[E], is_peer_closed: impl Fn(&E) -> bool) {
+    assert_eq!(errors.len(), SEND_RACE_ERRORS);
+    for (send, error) in errors.iter().enumerate() {
+        assert!(
+            is_peer_closed(error),
+            "send #{send} after the outage must fail with PeerClosed (ADR-0166), got {error:?}",
+        );
+    }
+}
+
+/// ADR-0166 (issue #956): a producer sending back to back across an outage of
+/// a plain connection sees every post-outage send fail with `PeerClosed`. The
+/// driver's terminal sweep wakes the in-flight send before it latches
+/// `no_driver`, so the next send can be issued in between; before ADR-0166 it
+/// failed with the user-close `Closed`. Like the subscribe race, the window is
+/// too narrow to hit on every run: the proto, engine and differential tests
+/// pin it deterministically, this test pins the contract against a real
+/// broker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_client_sends_racing_an_outage_are_peer_closed()
+-> Result<(), Box<dyn std::error::Error>> {
+    use magnetar::runtime_tokio::ClientError;
+
+    let (broker_host, broker_port, _container) = start_pulsar().await?;
+    let gate = spawn_kill_gate(broker_host, broker_port).await?;
+    let client = tokio::time::timeout(
+        Duration::from_secs(40),
+        PulsarClient::builder()
+            .service_url(format!("pulsar://{}", gate.host_port))
+            .build(),
+    )
+    .await
+    .expect("client build must not exceed the test guard")
+    .expect("plain client must connect through the live gate");
+
+    let suffix = Uuid::new_v4().simple().to_string();
+    let producer = client
+        .producer(format!(
+            "persistent://public/default/magnetar-e2e-terminal-send-race-{suffix}"
+        ))
+        .create()
+        .await?;
+    // Healthy warm-up: one send proves the spliced path is live.
+    producer
+        .send(OutgoingMessage::with_payload(b"before-outage".to_vec()).into())
+        .await?;
+
+    let sent = AtomicUsize::new(0);
+    let sender = async {
+        let mut errors = Vec::new();
+        while errors.len() < SEND_RACE_ERRORS {
+            match producer
+                .send(OutgoingMessage::with_payload(b"racing".to_vec()).into())
+                .await
+            {
+                Ok(_) => {
+                    sent.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(error) => errors.push(error),
+            }
+        }
+        errors
+    };
+    let (errors, ()) = tokio::time::timeout(RACE_BOUND, async {
+        tokio::join!(sender, kill_after_warm_sends(&gate, &sent))
+    })
+    .await
+    .expect("every send must resolve promptly across the outage");
+    assert_sends_peer_closed(&errors, |error| matches!(error, ClientError::PeerClosed));
+    Ok(())
+}
+
+/// The Moonpool engine's twin of
+/// [`e2e_plain_client_sends_racing_an_outage_are_peer_closed`], through its
+/// runtime client, connected like
+/// [`e2e_plain_client_subscribes_racing_an_outage_fail_fast_moonpool`].
+#[cfg(feature = "moonpool")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_client_sends_racing_an_outage_are_peer_closed_moonpool()
+-> Result<(), Box<dyn std::error::Error>> {
+    use magnetar::proto::{ConnectionConfig, CreateProducerRequest};
+    use magnetar::runtime_moonpool::{Client, ClientError, MoonpoolEngine};
+    use moonpool_core::TokioProviders;
+
+    let (broker_host, broker_port, _container) = start_pulsar().await?;
+    let gate = spawn_kill_gate(broker_host, broker_port).await?;
+    let client = tokio::time::timeout(
+        Duration::from_secs(40),
+        Client::connect_plain_supervised(
+            &MoonpoolEngine::new(TokioProviders::new()),
+            &gate.host_port,
+            ConnectionConfig::default(),
+            None,
+            None,
+        ),
+    )
+    .await
+    .expect("client connect must not exceed the test guard")
+    .expect("plain client must connect through the live gate");
+
+    let suffix = Uuid::new_v4().simple().to_string();
+    let producer = client
+        .open_producer(CreateProducerRequest {
+            topic: format!("persistent://public/default/magnetar-e2e-terminal-send-race-{suffix}"),
+            ..Default::default()
+        })
+        .await?;
+    // Healthy warm-up: one send proves the spliced path is live.
+    producer
+        .send(OutgoingMessage::with_payload(b"before-outage".to_vec()).into())
+        .await?;
+
+    let sent = AtomicUsize::new(0);
+    let sender = async {
+        let mut errors = Vec::new();
+        while errors.len() < SEND_RACE_ERRORS {
+            match producer
+                .send(OutgoingMessage::with_payload(b"racing".to_vec()).into())
+                .await
+            {
+                Ok(_) => {
+                    sent.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(error) => errors.push(error),
+            }
+        }
+        errors
+    };
+    let (errors, ()) = tokio::time::timeout(RACE_BOUND, async {
+        tokio::join!(sender, kill_after_warm_sends(&gate, &sent))
+    })
+    .await
+    .expect("every send must resolve promptly across the outage");
+    assert_sends_peer_closed(&errors, |error| matches!(error, ClientError::PeerClosed));
     Ok(())
 }

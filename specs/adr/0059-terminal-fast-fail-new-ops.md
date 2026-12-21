@@ -1,6 +1,6 @@
 # ADR-0059 — Terminal-state fast-fail for NEW operations + no-driver signal
 
-- **Status**: Accepted (amended by [ADR-0129](0129-bound-and-fast-fail-pip-31-transaction-requests.md), entry-point guard list; by [ADR-0165](0165-resolve-a-request-parked-behind-the-terminal-sweep.md), requests admitted behind the terminal sweep)
+- **Status**: Accepted (amended by [ADR-0129](0129-bound-and-fast-fail-pip-31-transaction-requests.md), entry-point guard list; by [ADR-0165](0165-resolve-a-request-parked-behind-the-terminal-sweep.md), requests admitted behind the terminal sweep; by [ADR-0166](0166-classify-a-send-rejected-behind-the-terminal-sweep-as-peer-closed.md), sends rejected behind the terminal sweep)
 - **Date**: 2026-06-09
 - **Decider**: Florentin Dubois
 - **Tags**: reconnect, resilience, runtime, sans-io
@@ -12,6 +12,10 @@
 > **Amendment (2026-12-17, [ADR-0165](0165-resolve-a-request-parked-behind-the-terminal-sweep.md)).** The latch of § 2 is set after `fail_all_pending` and the guard of § 3 runs before the admission, so a request can still be admitted behind the sweep with no driver left to answer it (issue #953).
 > `Connection::register_waker` now records the sweep's `OpOutcome::Terminal` for a request whose waiter parks after the sweep, so it fails with `PeerClosed` at once instead of waiting out its operation timeout.
 > The guards and the latch are unchanged.
+
+> **Amendment (2026-12-21, [ADR-0166](0166-classify-a-send-rejected-behind-the-terminal-sweep-as-peer-closed.md)).** The sweep wakes the in-flight sends before the latch of § 2 is set, so a send issued in between was rejected by the closed slot with the latch still unset and surfaced as `Closed` (issue #956).
+> `fail_all_pending` now marks each slot it closes, in the same per-slot critical section, and § 3's send mapping and `Producer::is_terminal` treat a marked slot like a latched connection: the send fails with `PeerClosed`.
+> The guards, the latch and its ordering are unchanged.
 
 ## Context
 

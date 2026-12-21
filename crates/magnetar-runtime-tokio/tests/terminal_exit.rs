@@ -310,8 +310,11 @@ async fn new_ops_after_terminal_drop_fail_fast() {
     .expect("producer open must succeed");
 
     // One in-flight send drives the terminal drop; await it so the plain driver
-    // has run `fail_all_pending` (slot closed) and latched `no_driver` before we
-    // issue the fresh ops.
+    // has run `fail_all_pending` (slot closed) before we issue the fresh ops. The
+    // sweep wakes this send before the driver latches `no_driver`, so the fresh
+    // ops below may run on either side of the latch: each must fail with
+    // `PeerClosed` both ways (ADR-0165 for the requests, ADR-0166 for the send;
+    // issue #956 is this test catching the send in that window).
     let drop_res = tokio::time::timeout(HANG_GUARD, producer.send(outgoing(b"in-flight-trigger")))
         .await
         .expect("the in-flight send must resolve promptly on the terminal drop, not hang");
@@ -329,8 +332,9 @@ async fn new_ops_after_terminal_drop_fail_fast() {
     );
 
     // (1) A FRESH send on the same producer fast-fails with PeerClosed: the
-    // slot is `closed` and `no_driver` is latched, so the producer-send arm maps
-    // the proto-layer rejection to PeerClosed without registering anything.
+    // sweep closed the slot and marked it as its own, so the producer-send arm
+    // maps the proto-layer rejection to PeerClosed without registering anything,
+    // whether or not `no_driver` is latched yet (ADR-0166).
     let send_after = tokio::time::timeout(HANG_GUARD, producer.send(outgoing(b"after-terminal")))
         .await
         .expect("a post-terminal send must fast-fail synchronously, not hang");
@@ -341,7 +345,8 @@ async fn new_ops_after_terminal_drop_fail_fast() {
 
     // (2) A FRESH subscribe fast-fails at the entry-point guard
     // (`fail_if_no_driver`: is_closed() AND no_driver), never parking a doomed
-    // `CommandSubscribe`.
+    // `CommandSubscribe`; before the latch, its waiter gets the sweep's
+    // `Terminal` outcome the moment it parks (ADR-0165).
     let subscribe_after = tokio::time::timeout(
         HANG_GUARD,
         client.subscribe(SubscribeRequest {
@@ -360,7 +365,8 @@ async fn new_ops_after_terminal_drop_fail_fast() {
     );
 
     // (3) A FRESH producer.close() fast-fails at its `fail_if_no_driver` guard
-    // instead of registering a `CommandCloseProducer` no driver can resolve.
+    // instead of registering a `CommandCloseProducer` no driver can resolve;
+    // before the latch, the close request resolves like the subscribe above.
     let close_after = tokio::time::timeout(HANG_GUARD, producer.close())
         .await
         .expect("a post-terminal producer.close() must fast-fail synchronously, not hang");

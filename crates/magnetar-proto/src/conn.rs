@@ -1775,11 +1775,18 @@ impl Connection {
         // above, the per-slot mutex is taken below it in ONE acquisition (no
         // second slot loop, no connection-mutex read on the send hot path),
         // and the guard is dropped before the user wakers fire.
+        //
+        // The same acquisition records that the SWEEP closed the slot
+        // (ADR-0166). The engines latch `no_driver` only after this returns
+        // and the wakers below run first, so a caller woken here can send again
+        // before the latch; the marker lets it classify that rejection as a
+        // peer loss rather than a user close.
         let producer_handles: Vec<ProducerHandle> = self.producers.keys().copied().collect();
         for handle in producer_handles {
             let drained = self.producers.get(&handle).map(|slot| {
                 let mut slot_state = slot.state.lock();
                 slot_state.closed = true;
+                slot_state.closed_by_terminal_sweep = true;
                 slot.set_routing_ready(false);
                 slot_state.drain_pending_sends()
             });
@@ -12431,6 +12438,82 @@ mod conn_state_tests {
         assert!(
             matches!(send_err, ProtocolError::InvariantViolation(_)),
             "Connection::send rejection surfaces as InvariantViolation, got {send_err:?}"
+        );
+    }
+
+    /// ADR-0166 (issue #956): the terminal sweep records, in the same per-slot
+    /// critical section that closes a producer slot, that the SWEEP closed it.
+    /// The engines latch `no_driver` only after the sweep, and the sweep wakes
+    /// the in-flight send before that, so its caller can send again in between;
+    /// the marker is what lets the engine classify that rejection as a peer
+    /// loss. A user close never sets it: the sweep answers a close still pending
+    /// and drops that slot before it closes the others.
+    #[test]
+    fn terminal_sweep_marks_the_producer_slots_it_closes() {
+        let mut conn = Connection::new(
+            ConnectionConfig::default(),
+            std::sync::Arc::new(std::time::SystemTime::now),
+        );
+        conn.begin_handshake().expect("handshake");
+        conn.handle_bytes(Instant::now(), &handshake_response_bytes())
+            .expect("handle handshake");
+        let open = conn.create_producer(CreateProducerRequest {
+            topic: "persistent://public/default/swept-open".to_owned(),
+            ..Default::default()
+        });
+        let user_closed = conn.create_producer(CreateProducerRequest {
+            topic: "persistent://public/default/swept-user-closed".to_owned(),
+            ..Default::default()
+        });
+        let open_slot = conn.producer(open).cloned().expect("open slot");
+        let user_closed_slot = conn
+            .producer(user_closed)
+            .cloned()
+            .expect("user-closed slot");
+        assert!(!open_slot.closed_by_terminal_sweep());
+
+        // A user close shuts the slot but is not the sweep.
+        let _close = conn.close_producer(user_closed);
+        assert!(user_closed_slot.state.lock().closed);
+        assert!(
+            !user_closed_slot.closed_by_terminal_sweep(),
+            "a user close must not read as a terminal sweep"
+        );
+
+        conn.mark_disconnected();
+        conn.fail_all_pending("peer closed");
+        assert!(open_slot.state.lock().closed);
+        assert!(
+            open_slot.closed_by_terminal_sweep(),
+            "the sweep must mark the slot it closes"
+        );
+        assert!(
+            conn.producer(user_closed).is_none() && !user_closed_slot.closed_by_terminal_sweep(),
+            "the sweep answers a pending user close and drops its slot unmarked: that \
+             producer was closed by its user"
+        );
+        let rejected = open_slot
+            .try_queue_send_reserved(
+                crate::producer::OutgoingMessage {
+                    payload: bytes::Bytes::from_static(b"behind-the-sweep"),
+                    metadata: pb::MessageMetadata::default(),
+                    uncompressed_size: 16,
+                    num_messages: 1,
+                    txn_id: None,
+                    source_message_id: None,
+                },
+                crate::memory_limit::MemoryReservation::default(),
+                0,
+                Instant::now(),
+            )
+            .expect_err("a send behind the sweep is rejected");
+        assert!(
+            matches!(rejected, crate::error::ProducerError::Closed),
+            "the rejection itself is unchanged, got {rejected:?}"
+        );
+        assert!(
+            open_slot.closed_by_terminal_sweep(),
+            "the marker is never cleared"
         );
     }
 
