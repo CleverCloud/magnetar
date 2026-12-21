@@ -282,6 +282,12 @@ pub struct ProducerState {
     /// Typed terminal failure recorded when the broker terminally rejected this producer's
     /// re-attach (issue #935). Set under the slot lock before `closed` flips.
     pub(crate) terminal_detail: Option<crate::error::TerminalFailure>,
+    /// Set by [`crate::Connection::fail_all_pending`] in the same per-slot critical section that
+    /// flips [`Self::closed`]: this slot was closed by its connection's terminal sweep, not by
+    /// its user (ADR-0166). Never cleared. The engines read it through
+    /// [`ProducerSlot::closed_by_terminal_sweep`] to classify a rejected send as a peer loss
+    /// without waiting for their own `no_driver` latch, which lands after the sweep.
+    pub(crate) closed_by_terminal_sweep: bool,
     /// One-shot: the next retry leg sleeps zero (a broker close carried an assigned broker
     /// URL, Java's immediate reconnect). Cleared when read and on re-attach success.
     pub(crate) reattach_immediately: bool,
@@ -517,6 +523,15 @@ impl ProducerSlot {
     #[must_use]
     pub fn terminal_failure(&self) -> Option<crate::error::TerminalFailure> {
         self.state.lock().terminal_detail.clone()
+    }
+
+    /// `true` once [`crate::Connection::fail_all_pending`] closed this slot: its connection
+    /// went terminally away, so a send it now rejects is a peer loss, not a user close
+    /// (ADR-0166). Set in the same per-slot critical section as the `closed` flag, so a send
+    /// rejected for that flag always sees it. Per-slot read.
+    #[must_use]
+    pub fn closed_by_terminal_sweep(&self) -> bool {
+        self.state.lock().closed_by_terminal_sweep
     }
 
     /// Lifecycle state of this producer (issue #935). Per-slot read.
@@ -801,6 +816,7 @@ impl ProducerState {
             transient_open_attempts: 0,
             last_open_error: None,
             terminal_detail: None,
+            closed_by_terminal_sweep: false,
             reattach_immediately: false,
             total_msgs_sent: 0,
             total_bytes_sent: 0,

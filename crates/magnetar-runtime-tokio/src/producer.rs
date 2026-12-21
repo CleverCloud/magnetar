@@ -656,8 +656,8 @@ impl Producer {
 
     /// `true` once this producer can never send again because of the broker or the
     /// connection: the broker terminally failed it (see [`Self::terminal_failure`]) or the
-    /// connection is gone for good with no driver. A user close is reported by
-    /// [`Self::is_closed`] instead.
+    /// connection is gone for good, with no driver or swept by its terminal exit (ADR-0166). A user
+    /// close is reported by [`Self::is_closed`] instead.
     ///
     /// Per-slot read — does NOT take the global Connection mutex.
     #[must_use]
@@ -668,6 +668,7 @@ impl Producer {
                 .current()
                 .no_driver
                 .load(std::sync::atomic::Ordering::SeqCst)
+            || self.slot.closed_by_terminal_sweep()
     }
 
     /// The typed reason the broker terminally failed this producer (issue #935), or `None`.
@@ -999,10 +1000,11 @@ impl Future for SendFut {
 }
 
 /// Map a synchronous send rejection by its cause (issue #935): a broker-terminal slot
-/// surfaces its typed failure, a driver-less connection `PeerClosed` (ADR-0059), a
-/// user-closed producer `Closed`; any other rejection concerns the message itself (e.g. too
-/// large with chunking disabled) and is `Other("send: …")`. Shared by the fast path and the
-/// memory-reserving path so one condition has one error shape.
+/// surfaces its typed failure, a driver-less connection or a slot its connection's terminal
+/// sweep closed `PeerClosed` (ADR-0059, ADR-0166), a user-closed producer `Closed`; any other
+/// rejection concerns the message itself (e.g. too large with chunking disabled) and is
+/// `Other("send: …")`. Shared by the fast path and the memory-reserving path so one condition has
+/// one error shape.
 ///
 /// Takes only the per-slot mutex, never the global one (ADR-0038).
 fn rejected_send_error(
@@ -1013,7 +1015,10 @@ fn rejected_send_error(
     if let Some(failure) = slot.terminal_failure() {
         return ClientError::Terminated(failure);
     }
-    if shared.no_driver.load(std::sync::atomic::Ordering::SeqCst) {
+    // ADR-0166: the terminal sweep wakes the in-flight sends before the driver latches
+    // `no_driver`, so a send issued in between must read the sweep's own per-slot marker.
+    if shared.no_driver.load(std::sync::atomic::Ordering::SeqCst) || slot.closed_by_terminal_sweep()
+    {
         return ClientError::PeerClosed;
     }
     match err {
@@ -1554,6 +1559,59 @@ mod tests {
                     .expect("ciphertext wraps exactly one LZ4 block");
             assert_eq!(plain.as_ref(), payload.as_slice());
         }
+    }
+
+    /// ADR-0166 (issue #956): the terminal sweep wakes the in-flight send before the driver
+    /// latches `no_driver`, so its caller can send again in between. That later send must fail
+    /// with `PeerClosed` like the in-flight one, not with the user-close `Closed`, and the
+    /// producer must already report itself terminal. The sweep is run by hand and the latch
+    /// left unset, which is exactly the window. 1:1 with the moonpool engine.
+    #[tokio::test(flavor = "current_thread")]
+    async fn send_rejected_behind_the_terminal_sweep_is_peer_closed() {
+        let shared = handshake_complete_shared();
+        let handle = shared.inner.lock().create_producer(CreateProducerRequest {
+            topic: "persistent://public/default/behind-the-sweep".to_owned(),
+            ..Default::default()
+        });
+        let producer = Producer::assemble(
+            shared.clone(),
+            handle,
+            slot_for(&shared, handle),
+            CompressionKind::None,
+            None,
+        );
+        let message = |payload: &'static [u8]| OutgoingMessage {
+            payload: Bytes::from_static(payload),
+            metadata: pb::MessageMetadata::default(),
+            uncompressed_size: payload.len() as u32,
+            num_messages: 1,
+            txn_id: None,
+            source_message_id: None,
+        };
+        let in_flight = producer.send(message(b"in-flight"));
+        {
+            let mut conn = shared.inner.lock();
+            conn.mark_disconnected();
+            conn.fail_all_pending("peer closed");
+        }
+        assert!(
+            !shared.is_no_driver(),
+            "the driver has not latched no_driver yet"
+        );
+        let in_flight = in_flight.await;
+        assert!(
+            matches!(in_flight, Err(ClientError::PeerClosed)),
+            "the swept in-flight send is a peer loss, got {in_flight:?}"
+        );
+        assert!(
+            producer.is_terminal(),
+            "a producer its connection's sweep closed is terminal before the latch"
+        );
+        let behind = producer.send(message(b"behind-the-sweep")).await;
+        assert!(
+            matches!(behind, Err(ClientError::PeerClosed)),
+            "a send issued behind the terminal sweep must fail with PeerClosed, got {behind:?}"
+        );
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
