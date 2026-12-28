@@ -51,7 +51,7 @@ Its current coverage is explicitly partial; a baseline must be qualified before 
   - `AutoClusterFailover`), PIP-145 (regex topic discovery), PIP-188 (`TOPIC_MIGRATED` with supervised reconnect), PIP-313 (force unsubscribe).
     See [Supported PIPs](#supported-pips).
 - **Resilience**: supervised reconnect with `Connection::reset` (Stage 2) + producer / consumer rebuild via `rebuild_producers` / `rebuild_consumers` (Stage 3) + `memory_limit` runtime enforcement for both Java policies + one client-wide publish-bytes budget shared by every connection, reserved via `AtomicU64` CAS in `Producer::send` and released when the publish leaves the client ([ADR-0111](specs/adr/0111-share-one-memory-limit-controller-per-client.md)).
-  Single and chunked publishes replay transparently; non-replayable batched sends fail deterministically, established durable consumers defer to the broker cursor, and non-durable consumers reuse only their original start position on reattach ([ADR-0096](specs/adr/0096-reconnect-batch-and-durable-cursor-safety.md), [ADR-0099](specs/adr/0099-nondurable-reattach-cursor-safety.md)).
+  Single and chunked publishes replay transparently; non-replayable batched sends fail deterministically, established durable consumers defer to the broker cursor, non-durable `Exclusive` / `Failover` consumers (readers included) resume behind the last message handed to the application, and non-durable `Shared` / `Key_Shared` consumers reuse their original start position on reattach ([ADR-0096](specs/adr/0096-reconnect-batch-and-durable-cursor-safety.md), [ADR-0099](specs/adr/0099-nondurable-reattach-cursor-safety.md), [ADR-0167](specs/adr/0167-resume-a-non-durable-ordered-consumer-behind-its-last-message.md)).
   Every supervised redial bounds its binary handshake by one fixed `operation_timeout`, including authentication challenges; a socket that never reaches `Connected` cannot reset the retry budget merely by outliving `drop_grace` ([ADR-0052](specs/adr/0052-initial-connect-timeout-retry.md), [ADR-0061](specs/adr/0061-supervisor-give-up-counts-handshake-failures.md)).
   Cancelling an ordinary consumer subscribe closes its pending or unobserved successful registration on the same connection, so late broker creation cannot block the next Exclusive subscriber. Reset retains the waiter token but requires a new session's acknowledgement ([ADR-0100](specs/adr/0100-close-cancelled-producer-open-before-retry.md)).
   A late scalable child open whose assignment was removed is closed physically without republishing completion to a closed or replacement model child; physical close errors remain observable ([ADR-0120](specs/adr/0120-assignment-driven-m1-hardened-stream-consumer.md)).
@@ -297,6 +297,12 @@ while let Ok(msg) = reader.receive().await {
 }
 # Ok(()) }
 ```
+
+After a reconnect or a topic unload, a reader resumes behind the last message it handed out, whatever its start position ([ADR-0167](specs/adr/0167-resume-a-non-durable-ordered-consumer-behind-its-last-message.md)).
+Two limits remain for a non-durable consumer:
+
+- A reader at the latest message that has not received any message yet has no position to resume from, so it skips what is published until it is attached again.
+- A non-durable `Shared` or `Key_Shared` consumer always starts over from its original start position; at the latest message, the default, it skips what is published while it is detached.
 
 ### Partitioned producer + consumer
 

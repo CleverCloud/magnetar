@@ -14,8 +14,10 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::BytesMut;
+use magnetar_proto::pb::command_subscribe::SubType;
 use magnetar_proto::{
     ConnectionConfig, CreateProducerRequest, FrameError, MessageId, SubscribeRequest, decode_one,
     encode_command, pb,
@@ -48,6 +50,11 @@ impl DnsResolver for FixedResolver {
 /// `spawn_full_broker` helper byte-for-byte so the engine surfaces stay
 /// identical in shape.
 async fn spawn_full_broker() -> (String, String) {
+    spawn_counting_broker(Arc::default()).await
+}
+
+/// [`spawn_full_broker`], counting the `CommandRedeliverUnacknowledgedMessages` it receives.
+async fn spawn_counting_broker(redeliveries: Arc<AtomicUsize>) -> (String, String) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("broker bind");
     let addr = listener.local_addr().expect("local_addr");
     tokio::spawn(async move {
@@ -55,15 +62,16 @@ async fn spawn_full_broker() -> (String, String) {
             let Ok((mut stream, _)) = listener.accept().await else {
                 return;
             };
+            let redeliveries = redeliveries.clone();
             tokio::spawn(async move {
-                run_full_broker_conn(&mut stream).await;
+                run_full_broker_conn(&mut stream, &redeliveries).await;
             });
         }
     });
     (addr.to_string(), format!("pulsar://{addr}"))
 }
 
-async fn run_full_broker_conn(stream: &mut tokio::net::TcpStream) {
+async fn run_full_broker_conn(stream: &mut tokio::net::TcpStream, redeliveries: &AtomicUsize) {
     let mut read_buf = BytesMut::with_capacity(8 * 1024);
     let mut out_buf = BytesMut::with_capacity(8 * 1024);
     let mut producer_ledger: u64 = 100;
@@ -79,6 +87,9 @@ async fn run_full_broker_conn(stream: &mut tokio::net::TcpStream) {
             };
             let consumed = before - framed.len();
             let _ = read_buf.split_to(consumed);
+            if frame.command.redeliver_unacknowledged_messages.is_some() {
+                redeliveries.fetch_add(1, Ordering::SeqCst);
+            }
             handle_full_frame(
                 &frame,
                 &mut out_buf,
@@ -554,6 +565,57 @@ async fn consumer_seek_paths_complete() {
         .await
         .expect("seek_to_timestamp did not time out")
         .expect("seek_to_timestamp ok");
+    client.close().await;
+}
+
+/// A completed seek asks the broker to redeliver everything unacknowledged, except for a
+/// non-durable `Exclusive` / `Failover` consumer: the broker would only send it twice what the
+/// re-attach already made it send (ADR-0167).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seek_requests_a_redelivery_except_for_a_resuming_consumer() {
+    let redeliveries = Arc::new(AtomicUsize::new(0));
+    let (_host_port, url) = spawn_counting_broker(redeliveries.clone()).await;
+    let client = tokio::time::timeout(
+        HANG_GUARD,
+        Client::connect(&url, ConnectionConfig::default()),
+    )
+    .await
+    .expect("connect did not time out")
+    .expect("connect ok");
+    for (sub_type, durable, expected) in [
+        (SubType::Exclusive, false, 0),
+        (SubType::Failover, false, 0),
+        (SubType::Shared, false, 1),
+        (SubType::Exclusive, true, 1),
+    ] {
+        redeliveries.store(0, Ordering::SeqCst);
+        let request = SubscribeRequest {
+            topic: "persistent://public/default/coverage-close-seek-redelivery".to_owned(),
+            subscription: format!("{sub_type:?}-{durable}"),
+            sub_type,
+            durable,
+            receiver_queue_size: 16,
+            ..Default::default()
+        };
+        let consumer = tokio::time::timeout(HANG_GUARD, client.subscribe(request))
+            .await
+            .expect("subscribe did not time out")
+            .expect("subscribe ok");
+        tokio::time::timeout(HANG_GUARD, consumer.seek_to_message(MessageId::EARLIEST))
+            .await
+            .expect("seek did not time out")
+            .expect("seek ok");
+        // The broker answers in order, so this reply follows everything the seek sent.
+        tokio::time::timeout(HANG_GUARD, consumer.last_message_id())
+            .await
+            .expect("last_message_id did not time out")
+            .expect("last_message_id ok");
+        assert_eq!(
+            redeliveries.load(Ordering::SeqCst),
+            expected,
+            "redelivery requests of a {sub_type:?} consumer, durable: {durable}"
+        );
+    }
     client.close().await;
 }
 

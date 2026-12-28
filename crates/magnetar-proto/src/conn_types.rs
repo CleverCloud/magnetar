@@ -1120,6 +1120,9 @@ pub struct SubscribeRequest {
     /// `Fixed` policy). Mirrors the cadence Java drives its auto-scale check on.
     pub receiver_queue_adjust_interval: Option<Duration>,
     /// Initial position to read from.
+    ///
+    /// A non-durable `Exclusive` or `Failover` consumer that did not start at the latest message
+    /// re-attaches with `Earliest`, for a cluster where its position is past the end (ADR-0167).
     pub initial_position: pb::command_subscribe::InitialPosition,
     /// Consumer name (optional — broker assigns one).
     pub consumer_name: Option<String>,
@@ -1143,7 +1146,8 @@ pub struct SubscribeRequest {
     /// Optional starting message id for a fresh subscription. Mirrors Java
     /// `ReaderBuilder#startMessageId` / `ConsumerBuilder#startMessageId` and the
     /// `CommandSubscribe.start_message_id` wire field. Has no effect on a subscription
-    /// that already has a persisted cursor.
+    /// that already has a persisted cursor. A non-durable `Exclusive` or `Failover` consumer
+    /// re-attaches behind the last message handed to the application instead (ADR-0167).
     pub start_message_id: Option<MessageId>,
     /// Mirrors `CommandSubscribe.replicate_subscription_state`. When `Some(true)`, the broker
     /// replicates this subscription's cursor across geo-replicated clusters. Defaults to
@@ -1155,6 +1159,8 @@ pub struct SubscribeRequest {
     pub force_topic_creation: Option<bool>,
     /// Mirrors `CommandSubscribe.start_message_rollback_duration_sec`. Rolls the subscription
     /// cursor back by N seconds at subscribe time, so the consumer re-reads recent history.
+    /// A non-durable `Exclusive` or `Failover` consumer sends it only until it has a position of
+    /// its own (ADR-0167).
     pub start_message_rollback_duration_sec: Option<u64>,
     /// Mirrors Java `DeadLetterPolicy#maxRedeliverCount`. When a message has been redelivered
     /// more than this many times, the consumer routes it into the dead-letter queue instead

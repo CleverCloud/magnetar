@@ -55,6 +55,8 @@ struct State {
     next: u64,
     /// Seeks the broker has honoured, as the entry each one moved the position to.
     seeks: Vec<u64>,
+    /// Redelivery requests received.
+    redeliveries: usize,
     /// Answer `CommandGetLastMessageId` with an error instead of the head.
     head_fails: bool,
     /// Answer `CommandSeek` with an error instead of honouring it.
@@ -79,6 +81,7 @@ impl FakeBroker {
             len,
             next: 0,
             seeks: Vec::new(),
+            redeliveries: 0,
             head_fails: false,
             seek_fails: false,
             empty_head_ledger: LEDGER,
@@ -102,6 +105,12 @@ impl FakeBroker {
     /// Entries each honoured seek moved the broker's position to.
     fn seeks(&self) -> Vec<u64> {
         self.state.lock().seeks.clone()
+    }
+
+    /// Redelivery requests received. A real broker answers one by sending everything since the
+    /// seek again, so a reader that sends one after a seek would read the replay twice.
+    fn redeliveries(&self) -> usize {
+        self.state.lock().redeliveries
     }
 
     /// Append one entry to the log.
@@ -342,6 +351,9 @@ async fn serve(mut stream: TcpStream, conn: u64, state: Arc<Mutex<State>>) {
                 Err(_) => return,
             };
             let _ = read_buf.split_to(before - framed.len());
+            if frame.command.redeliver_unacknowledged_messages.is_some() {
+                state.lock().redeliveries += 1;
+            }
             handle_command(&frame.command, conn, &state);
         }
         let out = state.lock().outbox.remove(&conn);
@@ -608,6 +620,12 @@ mod scenario {
         assert!(
             reader.has_message_available().await.expect("available"),
             "after a seek to entry 1 the broker replays entries 1 and 2"
+        );
+        // `has_message_available` waited for a reply that follows everything the seek sent.
+        assert_eq!(
+            broker.redeliveries(),
+            0,
+            "the replay must not be asked for a second time (ADR-0167)"
         );
         assert_eq!(reader.read_entries(2).await, [1, 2], "the replay");
         assert!(

@@ -585,8 +585,14 @@ async fn e2e_partial_batch_ack_and_durable_cursor_survive_reconnect()
     plain_producer
         .send(OutgoingMessage::with_payload(b"non-durable".to_vec()).into())
         .await?;
-    let non_durable_message = tokio::time::timeout(WAIT, non_durable.receive()).await??;
-    non_durable.ack(non_durable_message.message_id).await?;
+    // The consumer starts at the earliest message: read past the topic's earlier batch.
+    let non_durable_message = loop {
+        let message = tokio::time::timeout(WAIT, non_durable.receive()).await??;
+        non_durable.ack(message.message_id).await?;
+        if message.payload.as_ref() == b"non-durable" {
+            break message;
+        }
+    };
 
     gate.cut_current();
     gate.wait_for_sessions(3).await;
@@ -595,8 +601,24 @@ async fn e2e_partial_batch_ack_and_durable_cursor_survive_reconnect()
         .await;
     let resumed = subscribes[non_durable_subscribe_index + 1]
         .as_ref()
-        .expect("a non-durable reattach must retain its original start position");
-    assert_eq!((resumed.ledger_id, resumed.entry_id), (u64::MAX, u64::MAX));
+        .expect("a non-durable Exclusive reattach must send the position it resumes from");
+    assert_eq!(
+        (resumed.ledger_id, resumed.entry_id),
+        (
+            non_durable_message.message_id.ledger_id,
+            non_durable_message.message_id.entry_id
+        ),
+        "a non-durable Exclusive reattach resumes behind the last message handed over (#958)"
+    );
+    plain_producer
+        .send(OutgoingMessage::with_payload(b"after-reattach".to_vec()).into())
+        .await?;
+    let after_reattach = tokio::time::timeout(WAIT, non_durable.receive()).await??;
+    assert_eq!(
+        after_reattach.payload.as_ref(),
+        b"after-reattach",
+        "neither the topic's earlier messages nor the last one handed over may come back"
+    );
 
     non_durable.close().await?;
     plain_producer.close().await?;

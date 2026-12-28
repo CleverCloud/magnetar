@@ -169,7 +169,8 @@ impl Drop for ConsumerCloseGuard {
 /// would take the rest with it: a drained dead letter is in no queue and no unacked tracker, so
 /// the broker would keep it unacked against this consumer with nobody left to hand it back.
 /// Whatever is still owed when the guard drops goes back to the front of the buffer through
-/// [`magnetar_proto::Connection::restore_dead_letter`], which skips it after a session reset.
+/// [`magnetar_proto::Connection::restore_dead_letter`], which skips after a session reset what the
+/// broker sends again.
 /// The `Drop` takes the connection lock (and, inside it, the slot lock), so the guard is only ever
 /// dropped with neither held. 1:1 with `magnetar_runtime_moonpool::Consumer`'s guard of the same
 /// name.
@@ -1147,6 +1148,7 @@ impl Consumer {
                 crate::driver::notify_retry_generation_replaced(&shared);
                 let resubscribed = resub_request_id.is_some();
                 let mut rehomed = false;
+                let mut redeliver_unacked_all = false;
                 if let Some(waiter_id) = resub_request_id {
                     // Must wait for the broker to ACK the re-subscribe before
                     // sending Flow + Redeliver. Pulsar's `ServerCnx.handleFlow`
@@ -1175,11 +1177,11 @@ impl Consumer {
                     {
                         SeekResubscribe::Acked => {
                             let now = std::time::Instant::now();
-                            self.binding.with_locked_then_wake(|conn| {
+                            redeliver_unacked_all = self.binding.with_locked_then_wake(|conn| {
                                 if receiver_queue_size != 0 {
                                     let _ = conn.initial_flow(self.handle, now);
                                 }
-                                conn.redeliver_unacked_all(self.handle);
+                                conn.redeliver_unacked_after_seek(self.handle)
                             });
                         }
                         SeekResubscribe::Rehomed => rehomed = true,
@@ -1189,11 +1191,9 @@ impl Consumer {
                 // resubscribe context: the broker quiesces the subscription
                 // on seek without a `CommandCloseConsumer`, so the engine
                 // re-subscribes, replays the initial flow permits, and asks
-                // for full redelivery.
+                // for full redelivery unless the consumer resumes by
+                // itself (ADR-0167).
                 let initial_flow_permits = receiver_queue_size as u64;
-                // Bound outside the macro: a `tracing` field expression only runs when a
-                // subscriber enables the level, and the sim-coverage gate runs with none.
-                let redeliver_unacked_all = resubscribed && !rehomed;
                 tracing::info!(
                     topic = %self.slot.identity.topic,
                     subscription = %self.slot.identity.subscription,
@@ -1471,8 +1471,9 @@ impl Consumer {
     /// reach the DLQ, so that message can be republished twice (the pipeline is at-least-once,
     /// and the original stays unacked until a republish completes). A message whose publish
     /// succeeded is not put back when its ack fails: re-publishing it would only duplicate it.
-    /// Nothing is put back after a session reset, which empties the buffer and makes the
-    /// broker redeliver the unacked messages.
+    /// After a session reset nothing is put back that the broker sends again: every message,
+    /// or, for a non-durable `Exclusive` / `Failover` consumer, those that are not behind the
+    /// position it resumes from (ADR-0167).
     ///
     /// # Errors
     ///

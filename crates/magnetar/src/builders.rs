@@ -645,6 +645,11 @@ impl<'a, E: crate::Engine> ConsumerBuilder<'a, E> {
     /// ([`Self::durable`]`(false)`), when it creates that subscription's cursor: a durable
     /// subscription starts from its persisted cursor, or from the initial position when it is new.
     ///
+    /// When it re-attaches, a non-durable `Exclusive` or `Failover` consumer resumes behind the
+    /// last message handed to the application. A non-durable `Shared` or `Key_Shared` one always
+    /// starts again from this id; at the latest message, the default, it skips what is published
+    /// while it is detached.
+    ///
     /// For a partitioned topic use
     /// [`crate::PartitionedConsumerBuilder::start_message_id`], which sends the id to its own
     /// partition only (issue #945, ADR-0163).
@@ -1105,6 +1110,10 @@ impl<'a, E: crate::Engine> ReaderBuilder<'a, E> {
     /// Override the initial message id the reader starts from. Mirrors Java
     /// `ReaderBuilder#startMessageId`. Pass [`magnetar_proto::MessageId::EARLIEST`] /
     /// [`magnetar_proto::MessageId::LATEST`] for the sentinel positions.
+    ///
+    /// After a reconnect or a topic unload the reader resumes behind the last message it handed
+    /// out, not here. A reader at the latest message that has not received any message yet has no
+    /// position to resume from, and skips what is published until it is attached again.
     #[must_use]
     pub fn start_message_id(mut self, id: magnetar_proto::MessageId) -> Self {
         self.inner = self.inner.start_message_id(id);

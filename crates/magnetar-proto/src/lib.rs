@@ -99,6 +99,7 @@ pub mod memory_limit;
 pub mod operation_retry;
 pub mod producer;
 pub mod receiver_queue;
+pub(crate) mod resume;
 /// PIP-460 scalable-consumer registration + namespace-watch state machines
 /// (experimental, ADR-0093).
 #[cfg(feature = "scalable-topics")]

@@ -1,6 +1,6 @@
 # ADR-0099 — Non-durable reattach cursor safety
 
-- **Status**: Accepted
+- **Status**: Accepted (amended by [ADR-0167](0167-resume-a-non-durable-ordered-consumer-behind-its-last-message.md): a non-durable `Exclusive` or `Failover` consumer resumes behind the last message handed to the application; the rule below stands for non-durable `Shared` and `Key_Shared`)
 - **Date**: 2026-08-11
 - **Decider**: Florentin Dubois
 - **Tags**: reconnect, acknowledgements, non-durable-subscription

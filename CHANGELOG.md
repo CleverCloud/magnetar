@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- A `Reader`, a `TableView` and any non-durable `Exclusive` or `Failover` consumer no longer lose messages when they re-attach after a reconnect, a topic unload or a move to another broker ([#958](https://github.com/CleverCloud/magnetar/issues/958), [ADR-0167](specs/adr/0167-resume-a-non-durable-ordered-consumer-behind-its-last-message.md)).
+  They used to re-send their original start position, so one that started at the latest message, the default, silently skipped everything published since its last message, and its prefetched messages too.
+  They now resume behind the last message handed to the application, or at the target of the last seek, and discard what the broker repeats.
+  A consumer that started at the earliest message or at an explicit id therefore no longer reads everything again after a reconnect, and a message waiting for redelivery at that moment is not sent again, as with the Java client.
+  Moved to a cluster that holds the topic under lower ledger ids, they read it from its first message, unless they started at the latest one.
+  Messages can still be skipped for a non-durable `Shared` or `Key_Shared` consumer that starts at the latest message, for a consumer at the latest message that has not received any message yet or moves to such a cluster, and for a chunked message whose first chunks expire during the outage.
+- `start_message_rollback_duration` is sent only until such a consumer has received a message or been moved by a seek.
+  The broker applied it again on every re-attach, overriding the position the consumer resumed from.
+- Such a consumer no longer receives messages twice after an awaited seek.
+  Both engines asked for a redelivery right after re-attaching it, and the broker answered by sending again what it had just sent.
+
 ## [2.4.1] - 2026-12-17
 
 ### Fixed

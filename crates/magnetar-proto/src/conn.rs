@@ -1530,6 +1530,11 @@ impl Connection {
         for slot in self.consumers.values() {
             let mut consumer = slot.state.lock();
             consumer.subscribe_waiter_completed = false;
+            consumer.note_queue_dropped();
+            let partly_handed_entry = consumer.resume.as_mut().and_then(|resume| {
+                resume.forget_seeks();
+                resume.partly_handed_entry()
+            });
             consumer.queue.clear();
             // The buffered-byte counter is the sum of the payloads the queues hold (the
             // out-of-memory guard's `in_flight_bytes`): it empties with them, or the dropped
@@ -1546,8 +1551,17 @@ impl Connection {
             consumer.granted_permits = 0;
             consumer.permit_balance = 0;
             consumer.consumed_since_flow = 0;
-            consumer.dead_letter_pending.clear();
-            consumer.batch_ack_tracker.clear();
+            // A consumer that resumes behind what it received (ADR-0167) is not sent again the
+            // dead letters behind its position, nor the members it was handed of a batch it is in
+            // the middle of: keep the former to be republished, and the acks already recorded for
+            // the latter.
+            if consumer.resume.is_none() {
+                consumer.dead_letter_pending.clear();
+            }
+            consumer.drop_dead_letters_sent_again();
+            consumer
+                .batch_ack_tracker
+                .retain(|entry, _| Some(*entry) == partly_handed_entry);
             // Wake every in-flight receive so they observe the queue is empty
             // and re-register on the freshly-handshaked connection.
             let wakers: Vec<std::task::Waker> = consumer.receive_wakers.drain().collect();
@@ -2804,8 +2818,10 @@ impl Connection {
     /// consumer's receive queue is "live" again and the broker resumes dispatching messages.
     ///
     /// An established durable subscription omits `start_message_id`: the broker's persisted
-    /// cursor is authoritative across reconnects. Fresh and non-durable subscriptions retain only
-    /// the caller's explicit original start position.
+    /// cursor is authoritative across reconnects. A non-durable `Exclusive` or `Failover`
+    /// subscription resumes behind the last message handed to the application (ADR-0167). A
+    /// never-attached durable subscription and a non-durable `Shared` or `Key_Shared` one use the
+    /// caller's original start position (ADR-0099).
     ///
     /// Consumers explicitly closed via [`Self::close_consumer`] / [`Self::unsubscribe`] (or by
     /// the broker via `CommandCloseConsumer`) are skipped — their `closed` flag is honoured.
@@ -2821,7 +2837,7 @@ impl Connection {
             .iter()
             .filter_map(|(handle, req)| {
                 let slot = self.consumers.get(handle)?;
-                let state = slot.state.lock();
+                let mut state = slot.state.lock();
                 if state.closed
                     || matches!(
                         state.terminal_operation,
@@ -2830,7 +2846,7 @@ impl Connection {
                 {
                     return None;
                 }
-                let resume = Self::consumer_reattach_start_message_id(req, &state);
+                let resume = Self::consumer_reattach_start_message_id(req, &mut state);
                 Some((*handle, req.clone(), resume))
             })
             .collect();
@@ -2911,13 +2927,17 @@ impl Connection {
         // (see the comment block in `CloseConsumer` branch above), so we
         // don't need to reset it here. Drain stale close and acknowledgement
         // events before replacing the logical waiter token.
-        let consumer = self.consumers.get(&handle)?.state.lock();
+        let mut consumer = self.consumers.get(&handle)?.state.lock();
         if !matches!(
             consumer.terminal_operation,
             crate::consumer::ConsumerTerminalOperation::Open
         ) {
             return None;
         }
+        // `None` uses the broker's cursor, which the seek just reset. A non-durable cursor may be
+        // gone by the time this subscribe lands (a topic unload in between), so a consumer that
+        // has a resume position sends it; the broker ignores it while the cursor exists.
+        let resume_from = consumer.begin_reattach();
         drop(consumer);
         self.events.retain(|ev| {
             !matches!(
@@ -2927,11 +2947,9 @@ impl Connection {
                     if *h == handle
             )
         });
-        // `None` here = use the broker's persisted cursor (just reset by the seek).
-        //
         // NOTE: we ONLY emit `CommandSubscribe` here. The runtime layer is
         // responsible for awaiting `SubscribeAcked` and THEN issuing
-        // `CommandFlow` + `CommandRedeliverUnacknowledgedMessages`. Pulsar's
+        // `CommandFlow` + [`Self::redeliver_unacked_after_seek`]. Pulsar's
         // broker drops `CommandFlow` for a consumer that doesn't exist yet —
         // `ServerCnx.handleFlow` logs "Couldn't find consumer to handle flow"
         // and returns silently. Sending Flow inline (before the broker's
@@ -2940,7 +2958,7 @@ impl Connection {
         // post-seek backlog. This was #67's root cause — the broker
         // confirmed `backlog 10` after the cursor reset, but no message ever
         // arrived because the permits were dropped on the floor.
-        let request_id = self.emit_command_subscribe(handle, &req, None, ack_action);
+        let request_id = self.emit_command_subscribe(handle, &req, resume_from, ack_action);
         Some(request_id)
     }
 
@@ -2954,7 +2972,7 @@ impl Connection {
     /// unchanged, so it re-attaches exactly like the same-broker `CommandCloseConsumer` arm.
     ///
     /// Unlike the awaiting future's continuation this does not follow the `Success` with
-    /// `redeliver_unacked_all`, the same shape the phase-2 hand-off
+    /// [`Self::redeliver_unacked_after_seek`], the same shape the phase-2 hand-off
     /// ([`Self::abandon_consumer_subscribe_waiter`]) and issue #307's in-place re-attach already
     /// have: the re-subscribed consumer starts from the cursor.
     ///
@@ -3820,6 +3838,7 @@ impl Connection {
                     if let Some(slot) = self.consumers.get(&handle) {
                         let mut consumer = slot.state.lock();
                         let _ = consumer.seek_acked();
+                        consumer.resume_from_applied_seek(request_id);
                         // The broker dropped this consumer applying the seek and the
                         // awaiting future re-subscribes it. Until it does, a future
                         // dropped in between hands the re-attach back
@@ -3829,7 +3848,9 @@ impl Connection {
                 }
                 if let Some(PendingRequestKind::ConsumerSeekForgotten { handle, .. }) = kind {
                     if let Some(slot) = self.consumers.get(&handle) {
-                        let _ = slot.state.lock().seek_acked();
+                        let mut consumer = slot.state.lock();
+                        let _ = consumer.seek_acked();
+                        consumer.resume_from_applied_seek(request_id);
                     }
                     let _ = self.reattach_after_unowned_seek(handle, false);
                 }
@@ -4521,9 +4542,9 @@ impl Connection {
                 // Re-subscribe the single running consumer in place, on the same
                 // connection, exactly like `rebuild_consumers` does per consumer
                 // on a reset and `resubscribe_consumer_after_seek` does after a
-                // seek: re-emit `CommandSubscribe` (resuming from the last acked
-                // id) and defer the initial `CommandFlow` to the broker's
-                // re-subscribe `Success` (the re-attach gate at the `Success`
+                // seek: re-emit `CommandSubscribe` (from the start position
+                // `consumer_reattach_start_message_id` selects) and defer the initial `CommandFlow`
+                // to the broker's re-subscribe `Success` (the re-attach gate at the `Success`
                 // arm), so flow lands on a live consumer id rather than being
                 // dropped mid-subscribe.
                 //
@@ -7089,6 +7110,7 @@ impl Connection {
         {
             state.defer_payload_processing = req.defer_payload_processing;
         }
+        state.resume = crate::resume::ResumeTracker::for_request(&req);
         seed_rate_window_baseline(
             &mut state.last_rate_snapshot,
             self.config.stats_interval,
@@ -7116,9 +7138,9 @@ impl Connection {
 
     /// Emit a `CommandSubscribe` carrying `req`'s parameters for the consumer identified by
     /// `handle`. `resume_from` overrides `req.start_message_id` — used by
-    /// [`Self::rebuild_consumers`] to point the broker at the post-ack position after a
-    /// reconnect. `ack_action` transfers acknowledgement ownership to the new
-    /// request while preserving an existing user waiter across driver-owned
+    /// every re-attach to point the broker at the position
+    /// `consumer_reattach_start_message_id` selects. `ack_action` transfers acknowledgement
+    /// ownership to the new request while preserving an existing user waiter across driver-owned
     /// retries and reconnect rebuilds.
     fn emit_command_subscribe(
         &mut self,
@@ -7152,6 +7174,21 @@ impl Connection {
             entry_bucket_dispatch: req.entry_bucket_dispatch.then_some(true),
         });
         let start_message_id = resume_from.map(MessageId::to_pb);
+        let (resumes, falls_back_to_earliest) =
+            self.consumers.get(&handle).map_or_default(|slot| {
+                let consumer = slot.state.lock();
+                consumer.resume.as_ref().map_or_default(|resume| {
+                    (
+                        !resume.is_at_requested_start(),
+                        resume.falls_back_to_earliest(),
+                    )
+                })
+            });
+        let initial_position = if falls_back_to_earliest {
+            pb::command_subscribe::InitialPosition::Earliest
+        } else {
+            req.initial_position
+        };
         let consumer_metadata: Vec<pb::KeyValue> = req
             .consumer_metadata
             .iter()
@@ -7173,10 +7210,12 @@ impl Connection {
             metadata: consumer_metadata,
             read_compacted: if req.read_compacted { Some(true) } else { None },
             schema: req.schema.clone(),
-            initial_position: Some(req.initial_position as i32),
+            initial_position: Some(initial_position as i32),
             replicate_subscription_state: req.replicate_subscription_state,
             force_topic_creation: req.force_topic_creation,
-            start_message_rollback_duration_sec: req.start_message_rollback_duration_sec,
+            start_message_rollback_duration_sec: req
+                .start_message_rollback_duration_sec
+                .filter(|_| !resumes),
             key_shared_meta,
             subscription_properties,
             consumer_epoch: None,
@@ -8082,6 +8121,25 @@ impl Connection {
         self.emit_redeliver_unacked(handle, Vec::new());
     }
 
+    /// Follow the initial `CommandFlow` of an awaited post-seek re-attach with
+    /// [`Self::redeliver_unacked_all`], for the consumers that need it. Returns whether it was
+    /// sent.
+    ///
+    /// A non-durable `Exclusive` or `Failover` consumer does not (ADR-0167): the broker has just
+    /// attached it at the seek target, so it holds nothing unacknowledged. The dispatcher of
+    /// these subscription types answers any redelivery request by rewinding its cursor, and would
+    /// send a second time what the `CommandFlow` already made it send.
+    pub fn redeliver_unacked_after_seek(&mut self, handle: ConsumerHandle) -> bool {
+        let resumes = self
+            .consumers
+            .get(&handle)
+            .is_some_and(|slot| slot.state.lock().resume.is_some());
+        if !resumes {
+            self.redeliver_unacked_all(handle);
+        }
+        !resumes
+    }
+
     /// Issue an explicit FLOW for a consumer.
     pub fn flow(&mut self, handle: ConsumerHandle, permits: u32) {
         if let Some(slot) = self.consumers.get(&handle) {
@@ -8239,21 +8297,26 @@ impl Connection {
     /// `drained_in_epoch` is [`Self::session_epoch`] as read in the same connection-lock section
     /// as the drain. A [`Self::reset`] since then has already emptied the buffer and the broker
     /// redelivers every unacked message to the new session, so the messages are dropped instead
-    /// of buffered a second time. They go straight into the buffer: they are not routed through
+    /// of buffered a second time. A consumer that resumes behind what it received (ADR-0167) is
+    /// not sent again the dead letters behind its position, so its [`Self::reset`] keeps those, and
+    /// this call restores those. They go straight into the buffer: they are not routed through
     /// the dead-letter classification again, which would refund their flow permit and count them
     /// in `total_msgs_dead_lettered` a second time. An unknown consumer ignores the call.
     pub fn restore_dead_letter(
         &mut self,
         handle: ConsumerHandle,
         drained_in_epoch: u64,
-        unprocessed: Vec<IncomingMessage>,
+        mut unprocessed: Vec<IncomingMessage>,
     ) {
         let same_session = drained_in_epoch == self.session_epoch;
-        if let Some(slot) = self.consumers.get(&handle).filter(|_| same_session) {
-            slot.state
-                .lock()
-                .dead_letter_pending
-                .splice(0..0, unprocessed);
+        if let Some(slot) = self.consumers.get(&handle) {
+            let mut consumer = slot.state.lock();
+            if !same_session {
+                consumer.retain_owed_dead_letters(&mut unprocessed);
+            }
+            if same_session || consumer.resume.is_some() {
+                consumer.dead_letter_pending.splice(0..0, unprocessed);
+            }
         }
     }
 
@@ -8460,6 +8523,11 @@ impl Connection {
         handle: ConsumerHandle,
         pb_ids: Vec<pb::MessageIdData>,
     ) {
+        if let Some(slot) = self.consumers.get(&handle)
+            && let Some(resume) = slot.state.lock().resume.as_mut()
+        {
+            resume.redelivery_requested(&pb_ids);
+        }
         let cmd = pb::CommandRedeliverUnacknowledgedMessages {
             consumer_id: handle.0,
             message_ids: pb_ids,
@@ -8525,6 +8593,11 @@ impl Connection {
         enqueued_at: Option<Instant>,
     ) -> RequestId {
         let request_id = self.alloc_request_id();
+        if let Some(slot) = self.consumers.get(&handle)
+            && let Some(resume) = slot.state.lock().resume.as_mut()
+        {
+            resume.seek_sent(request_id, &target);
+        }
         let (message_id, publish_time) = match target {
             SeekTarget::MessageId(mid) => (Some(broker_seek_message_id(mid.to_pb())), None),
             SeekTarget::MessageIdData(mid) => (Some(broker_seek_message_id(mid)), None),
@@ -10622,11 +10695,11 @@ impl Connection {
         let req = self.consumer_subscribe_requests.get(&handle)?.clone();
         let resume_from = {
             let slot = self.consumers.get(&handle)?;
-            let c = slot.state.lock();
+            let mut c = slot.state.lock();
             if c.closed {
                 return None;
             }
-            Self::consumer_reattach_start_message_id(&req, &c)
+            Self::consumer_reattach_start_message_id(&req, &mut c)
         };
         let request_id =
             self.emit_command_subscribe(handle, &req, resume_from, SubscribeAckAction::ReleaseFlow);
@@ -10675,11 +10748,11 @@ impl Connection {
         };
         let resume_from = {
             let slot = self.consumers.get(&handle)?;
-            let c = slot.state.lock();
+            let mut c = slot.state.lock();
             if !Self::consumer_reattach_in_place_is_eligible(&c) {
                 return None;
             }
-            Self::consumer_reattach_start_message_id(&req, &c)
+            Self::consumer_reattach_start_message_id(&req, &mut c)
         };
         // Drop the stale close-by-broker event(s) for this handle: the runtime's
         // `EventWaitFut` only consumes them while parked on the initial
@@ -11001,6 +11074,9 @@ impl Connection {
         let (restored, handed_off_waiter) = {
             let mut consumer = slot.state.lock();
             consumer.seek_reattach_owed = None;
+            if let Some(resume) = consumer.resume.as_mut() {
+                resume.forget_seeks();
+            }
             // Eligibility proved the current request is either the waiter's or flow-owned, and
             // a waiter-owned request is never completed while it is current.
             let handed_off_waiter = consumer.subscribe_waiter_id.take();
@@ -11151,9 +11227,11 @@ impl Connection {
     ///   priority order; a standby's re-attach re-enters that order. That is a subscription-wide
     ///   reshuffle to repair one slot, and the caller asked for a repair, not a failover.
     /// - **non-durable** — a non-durable subscription's cursor lives only as long as the consumer.
-    ///   Closing it discards that cursor, and the re-attach restarts from the subscribe request's
-    ///   `start_message_id` (ADR-0099), silently skipping or replaying the backlog. There is no
-    ///   in-place repair for a cursor the close destroys.
+    ///   Closing it discards that cursor with its acknowledgements. A `Shared` or `Key_Shared`
+    ///   re-attach then restarts from the subscribe request's `start_message_id` (ADR-0099),
+    ///   silently skipping or replaying the backlog, and an `Exclusive` one resumes behind the last
+    ///   message handed over (ADR-0167), so a message waiting for redelivery is not sent again.
+    ///   There is no in-place repair for a cursor the close destroys.
     ///
     /// Both refusals are made HERE rather than in
     /// `consumer_reattach_in_place_is_eligible`, which is shared with issue #307's
@@ -11315,11 +11393,19 @@ impl Connection {
         );
     }
 
+    /// The start position of the `CommandSubscribe` about to re-attach a consumer.
+    ///
+    /// A non-durable `Exclusive` / `Failover` consumer resumes from what it received (ADR-0167).
+    /// Otherwise an established durable consumer defers to the broker's cursor (ADR-0096), and
+    /// every other one uses the caller's original start position (ADR-0099).
     fn consumer_reattach_start_message_id(
         req: &SubscribeRequest,
-        state: &crate::consumer::ConsumerState,
+        state: &mut crate::consumer::ConsumerState,
     ) -> Option<MessageId> {
-        if req.durable && state.has_ever_attached {
+        if state.resume.is_some() {
+            state.drop_dead_letters_sent_again();
+            state.begin_reattach()
+        } else if req.durable && state.has_ever_attached {
             None
         } else {
             req.start_message_id
@@ -14352,6 +14438,7 @@ mod conn_state_tests {
             batch_size: 0,
         };
         let mut request = SubscribeRequest {
+            sub_type: pb::command_subscribe::SubType::Shared,
             durable: true,
             start_message_id: Some(original),
             ..Default::default()
@@ -14364,23 +14451,45 @@ mod conn_state_tests {
         );
 
         assert_eq!(
-            Connection::consumer_reattach_start_message_id(&request, &state),
+            Connection::consumer_reattach_start_message_id(&request, &mut state),
             Some(original),
             "a never-attached durable subscription retains its explicit initial position"
         );
 
         state.has_ever_attached = true;
         assert_eq!(
-            Connection::consumer_reattach_start_message_id(&request, &state),
+            Connection::consumer_reattach_start_message_id(&request, &mut state),
             None,
             "an established durable subscription defers to the broker cursor"
         );
 
         request.durable = false;
         assert_eq!(
-            Connection::consumer_reattach_start_message_id(&request, &state),
+            Connection::consumer_reattach_start_message_id(&request, &mut state),
             Some(original),
-            "a non-durable consumer restarts from the caller's original position"
+            "a non-durable Shared consumer restarts from the caller's original position"
+        );
+
+        request.sub_type = pb::command_subscribe::SubType::Exclusive;
+        state.resume = crate::resume::ResumeTracker::for_request(&request);
+        assert_eq!(
+            Connection::consumer_reattach_start_message_id(&request, &mut state),
+            Some(original),
+            "a non-durable Exclusive consumer that received nothing has no other position"
+        );
+        let handed = MessageId {
+            entry_id: 9,
+            ..original
+        };
+        state
+            .resume
+            .as_mut()
+            .expect("a non-durable Exclusive consumer is tracked")
+            .handed_over(&handed);
+        assert_eq!(
+            Connection::consumer_reattach_start_message_id(&request, &mut state),
+            Some(handed),
+            "a non-durable Exclusive consumer resumes behind the last message handed over"
         );
     }
 
@@ -23729,11 +23838,11 @@ mod conn_state_tests {
         );
 
         {
-            let state = conn.consumers[&handle].state.lock();
+            let mut state = conn.consumers[&handle].state.lock();
             assert_eq!(
                 Connection::consumer_reattach_start_message_id(
                     &conn.consumer_subscribe_requests[&handle],
-                    &state,
+                    &mut state,
                 ),
                 None,
                 "broker acceptance into a transaction must not override the durable broker cursor"
@@ -23778,7 +23887,7 @@ mod conn_state_tests {
         assert_eq!(
             Connection::consumer_reattach_start_message_id(
                 &conn.consumer_subscribe_requests[&handle],
-                &conn.consumers[&handle].state.lock(),
+                &mut conn.consumers[&handle].state.lock(),
             ),
             None,
             "committed acknowledgements still defer to the durable broker cursor"

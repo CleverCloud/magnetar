@@ -159,7 +159,7 @@ consumer.resubscribe()?;
 **Two subscription shapes have no rung 1**, and `resubscribe()` returns `Err` for both rather than doing something surprising:
 
 - **`Failover`** — the close really detaches the consumer, so the broker runs an election. An active consumer would hand its partition to a standby and come back at the end of the priority order. That is a subscription-wide reshuffle to repair one slot. Use rung 2 or rung 3.
-- **non-durable** — a non-durable subscription's cursor exists only while the consumer does. Closing it discards the cursor and the re-attach restarts from the subscription's configured start position, silently skipping or replaying the backlog. There is no in-place repair for a cursor the close destroys.
+- **non-durable** — a non-durable subscription's cursor exists only while the consumer does. Closing it discards the cursor with its acknowledgements: a `Shared` or `Key_Shared` re-attach restarts from the subscription's configured start position, silently skipping or replaying the backlog, and an `Exclusive` one resumes behind the last message it handed out ([ADR-0167](../specs/adr/0167-resume-a-non-durable-ordered-consumer-behind-its-last-message.md)), so a message waiting for redelivery is not sent again. There is no in-place repair for a cursor the close destroys.
 
 **What it repairs:** this client's own slot in the broker's dispatcher.
 

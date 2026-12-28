@@ -661,6 +661,9 @@ pub struct ConsumerState {
     /// future dropped between the reply and its continuation hand the re-attach to the
     /// connection ([`crate::Connection::abandon_consumer_seek_waiter`]).
     pub(crate) seek_reattach_owed: Option<RequestId>,
+    /// Where a non-durable `Exclusive` / `Failover` consumer resumes on a re-attach (ADR-0167).
+    /// `None` for every consumer whose re-attach does not depend on what it received.
+    pub(crate) resume: Option<crate::resume::ResumeTracker>,
     /// Per-consumer waker set. Each in-flight `receive()` future registers a
     /// `Waker` here via [`Self::register_receive_waker`] and evicts it on `Drop`
     /// via [`Self::cancel_receive_waker`]. When a new message arrives (or the
@@ -1321,7 +1324,7 @@ pub enum DeliverOutcome {
     /// The message was buffered, as a chunk or held back until an in-flight seek is answered;
     /// no user-visible message yet.
     Buffered,
-    /// The message was dropped (e.g. duplicate chunk).
+    /// The message was dropped (e.g. duplicate chunk, or already received before a re-attach).
     Dropped,
 }
 
@@ -1395,6 +1398,7 @@ impl ConsumerState {
             pending_seek: None,
             seek_rollback: None,
             seek_reattach_owed: None,
+            resume: None,
             receive_wakers: ParkedWakers::default(),
             terminal_operation: ConsumerTerminalOperation::Open,
             release_after_close: false,
@@ -1660,13 +1664,18 @@ impl ConsumerState {
     /// retired instead of re-granted, which is how the window comes down to the lowered target as
     /// the application pops. With no surplus every owed unit is refunded one for one, and a
     /// refund that settles entirely against it emits nothing (the owed count is still cleared).
+    ///
+    /// A zero-queue consumer is credited by its owner alone, so it gets back only the permits
+    /// spent on messages [`Self::deliver`] discarded as already received (ADR-0167): the owner
+    /// is still waiting for the message it granted them for.
     pub fn maybe_flow(&mut self) -> Option<pb::CommandFlow> {
-        if self.closed
-            || self.pending_seek.is_some()
-            || self.paused
-            || self.receiver_queue_size == 0
-        {
+        if self.closed || self.pending_seek.is_some() || self.paused {
             return None;
+        }
+        if self.receiver_queue_size == 0 {
+            let owed = self.resume.as_mut().map(|r| &mut r.owed_permits)?;
+            let permits = std::mem::take(owed);
+            return (permits > 0).then(|| self.grant(permits));
         }
         let threshold = self.flow_threshold();
         if self.consumed_since_flow < threshold {
@@ -1676,29 +1685,32 @@ impl ConsumerState {
         self.window_surplus = self.window_surplus.saturating_sub(retired);
         let permits = self.consumed_since_flow.saturating_sub(retired);
         self.consumed_since_flow = 0;
-        if permits == 0 {
-            return None;
-        }
+        (permits > 0).then(|| self.grant(permits))
+    }
+
+    /// Record a refill of `permits` and build its `CommandFlow`.
+    fn grant(&mut self, permits: u32) -> pb::CommandFlow {
         self.granted_permits = self.granted_permits.saturating_add(permits);
         self.permit_balance = self.permit_balance.saturating_add(permits);
         self.clear_stall_watch();
-        Some(pb::CommandFlow {
+        pb::CommandFlow {
             consumer_id: self.handle.0,
             message_permits: permits,
-        })
+        }
     }
 
     /// Credit the flow ledger for ONE dispatch unit the broker charged and the client will
     /// not (or no longer) hold against the receiver queue.
     ///
-    /// Five callers, one rule: a unit is refunded the moment the client decides it will
+    /// Six callers, one rule: a unit is refunded the moment the client decides it will
     /// never be popped, or the moment it actually is. [`Self::pop_message`] refunds a
     /// delivered message at the pop; the incomplete-chunk buffer in [`Self::deliver`] and
     /// the dead-letter branch of `classify_and_queue` (issue #437) refund at buffering,
     /// because neither will ever reach a pop; [`Self::record_marker_consumed`] refunds a
-    /// PIP-33 marker the conn-level filter drops; and [`Self::deliver`] refunds every charged
-    /// position of a batched entry no layout could decode (issue #860, ADR-0112). Nothing else may
-    /// call it — a `DeliverOutcome::Dropped` frame moves neither side of the mirror when it is
+    /// PIP-33 marker the conn-level filter drops; [`Self::deliver`] refunds every charged
+    /// position of a batched entry no layout could decode (issue #860, ADR-0112); and
+    /// `discard_resent` refunds what a re-attach made the broker repeat (ADR-0167). Nothing else
+    /// may call it — a `DeliverOutcome::Dropped` frame moves neither side of the mirror when it is
     /// dropped (a seek the broker rejects charges once, at the rollback, the units that
     /// overflowed what it could hold: `seek_rejected`), and neither does an ADR-0105
     /// `ack_set`-cleared batch position, which the broker never charged.
@@ -2094,6 +2106,9 @@ impl ConsumerState {
         // the enqueue bump in `classify_and_queue`.
         self.queued_bytes = self.queued_bytes.saturating_sub(msg.payload.len() as u64);
         self.record_broker_permit_consumed();
+        if let Some(resume) = self.resume.as_mut() {
+            resume.handed_over(&msg.message_id);
+        }
         if let Some(h) = self.receive_latency_hist.as_mut() {
             // `saturating_duration_since`, never `-`: `Instant - Instant` panics on underflow
             // and invariant #6 forbids panics outside `#[cfg(test)]`. A `now` behind
@@ -2132,6 +2147,71 @@ impl ConsumerState {
             histogram.saturating_record(latency_ms);
         }
         Some(entry)
+    }
+
+    /// Remember what the receive queue holds before it is emptied without being handed over.
+    pub(crate) fn note_queue_dropped(&mut self) {
+        if let Some(resume) = self.resume.as_mut() {
+            resume.queue_dropped(self.queue.iter().map(|msg| &msg.message_id));
+        }
+    }
+
+    /// This consumer lost its attachment or is about to be attached again: drop the dead letters
+    /// the broker will send again, or they would be both republished and delivered (ADR-0167).
+    /// Call it once what the receive queue loses is settled.
+    pub(crate) fn drop_dead_letters_sent_again(&mut self) {
+        if let Some(resume) = self.resume.as_mut() {
+            resume.detached(self.queue.back().map(|msg| &msg.message_id));
+            let mut pending = std::mem::take(&mut self.dead_letter_pending);
+            self.retain_owed_dead_letters(&mut pending);
+            self.dead_letter_pending = pending;
+        }
+    }
+
+    /// Drop from `dead_letters` what the last re-attach makes the broker send again.
+    pub(crate) fn retain_owed_dead_letters(&self, dead_letters: &mut Vec<IncomingMessage>) {
+        if let Some(resume) = self.resume.as_ref() {
+            dead_letters.retain(|msg| {
+                // Reassembly clears the chunk counters and keeps the uuid.
+                let chunked = msg.metadata.uuid.is_some();
+                resume.owes_dead_letter(&msg.message_id, chunked)
+            });
+        }
+    }
+
+    /// The start position of the `CommandSubscribe` about to re-attach this consumer, when it
+    /// resumes from what it received (ADR-0167); `None` also when the broker's default applies.
+    pub(crate) fn begin_reattach(&mut self) -> Option<MessageId> {
+        let queue_tail = self.queue.back().map(|msg| &msg.message_id);
+        self.resume.as_mut()?.reattach(queue_tail)
+    }
+
+    /// The broker applied the seek `request_id`: move the resume position (ADR-0167) to its
+    /// target, and drop what was received before it.
+    pub(crate) fn resume_from_applied_seek(&mut self, request_id: RequestId) {
+        if let Some(resume) = self.resume.as_mut()
+            && resume.seek_applied(request_id)
+        {
+            self.queue.clear();
+            self.queued_bytes = 0;
+            self.chunk_reassembly.clear();
+            self.chunk_reassembly_order.clear();
+            self.chunk_buffered_bytes = 0;
+        }
+    }
+
+    /// Account for `units` dispatch units that carry messages this consumer already received
+    /// before its re-attach: the broker charged them, nothing will pop them.
+    fn discard_resent(&mut self, units: u32) {
+        for _ in 0..units {
+            self.record_dispatch_unit();
+            self.record_broker_permit_consumed();
+        }
+        if self.receiver_queue_size == 0
+            && let Some(resume) = self.resume.as_mut()
+        {
+            resume.owed_permits = resume.owed_permits.saturating_add(units);
+        }
     }
 
     /// Drop every raw aggregate entry during seek or session reset.
@@ -2288,6 +2368,9 @@ impl ConsumerState {
         if self.closed {
             return Err(ConsumerError::Closed);
         }
+        if let Some(resume) = self.resume.as_mut() {
+            resume.received(&MessageId::from_pb(&cmd.message_id));
+        }
         // Java's `duringSeek` flag (apache/pulsar PR #21945, Jan 2024): while
         // a seek is in flight (we've sent CommandSeek but haven't yet seen
         // its CommandSuccess) the broker can keep dispatching pre-seek
@@ -2407,6 +2490,11 @@ impl ConsumerState {
                 // `processMessageChunk`'s `chunkId == 0` gate on buffer
                 // creation; the duplicate / out-of-order paths there discard.
                 if chunk_id != 0 && !self.chunk_reassembly.contains_key(&uuid) {
+                    // A re-attach that starts at the first chunk of one message can start in the
+                    // middle of another one, which was handed over before it.
+                    if self.resume.is_some() {
+                        self.discard_resent(1);
+                    }
                     tracing::warn!(
                         consumer_id = self.handle.0,
                         chunk_id,
@@ -2495,7 +2583,11 @@ impl ConsumerState {
                         .is_some()
                     {
                         // Duplicate chunk_id — drop without advancing progress
-                        // and without growing the byte accounting.
+                        // and without growing the byte accounting. A re-attach can repeat
+                        // the chunks a resuming consumer kept.
+                        if self.resume.is_some() {
+                            self.discard_resent(1);
+                        }
                         return Ok(DeliverOutcome::Dropped);
                     }
                     entry.received_chunks += 1;
@@ -2569,11 +2661,8 @@ impl ConsumerState {
                 let bem = entry.broker_entry_metadata;
 
                 // The "logical" message id is the *last* chunk's id (per Java
-                // `ChunkMessageIdImpl.getLastChunkMessageId`). first_chunk_message_id is
-                // already stored above; if the runtime needs it for ack, it should plumb it
-                // via metadata properties.
-                let _ = first_chunk_message_id;
-
+                // `ChunkMessageIdImpl.getLastChunkMessageId`). If the runtime needs the first
+                // chunk's id for ack, it should plumb it via metadata properties.
                 let im = IncomingMessage {
                     message_id,
                     metadata: final_meta_arc,
@@ -2583,9 +2672,16 @@ impl ConsumerState {
                     broker_entry_metadata: bem,
                     arrived_at: now,
                 };
-                self.total_chunked_msgs_received =
-                    self.total_chunked_msgs_received.saturating_add(1);
                 let trigger = self.classify_and_queue(im, redelivery_count, now);
+                if !matches!(trigger, DeliverOutcome::Dropped) {
+                    self.total_chunked_msgs_received =
+                        self.total_chunked_msgs_received.saturating_add(1);
+                }
+                if matches!(trigger, DeliverOutcome::Delivered { .. })
+                    && let Some(resume) = self.resume.as_mut()
+                {
+                    resume.queued_chunked(message_id, first_chunk_message_id);
+                }
                 self.wake_receivers();
                 return Ok(trigger);
             }
@@ -2607,6 +2703,16 @@ impl ConsumerState {
             // all-unacked bitset this branch has always built, so neither changes behaviour.
             let delivered_ack_set =
                 BatchAckEntry::from_delivered_ack_set(num_in_batch, &cmd.ack_set);
+            // An entry the application was handed in full before a re-attach is skipped before
+            // it touches the ack tracker: nobody would acknowledge it a second time.
+            if self
+                .resume
+                .as_ref()
+                .is_some_and(|resume| resume.is_whole_batch_resent(&message_id, num_in_batch))
+            {
+                self.discard_resent(delivered_ack_set.unacked_count());
+                return Ok(DeliverOutcome::Dropped);
+            }
             // PIP-54: stamp the per-batch ack tracker once. Subsequent acks of individual
             // positions in this batch clear bits in the bitset; the broker sees the partial
             // ack state and only advances the cursor once every position is acked.
@@ -2686,8 +2792,10 @@ impl ConsumerState {
                         broker_entry_metadata: shared_bem.clone(),
                         arrived_at: now,
                     };
-                    self.classify_and_queue(im, redelivery, now);
-                    delivered += 1;
+                    let outcome = self.classify_and_queue(im, redelivery, now);
+                    if !matches!(outcome, DeliverOutcome::Dropped) {
+                        delivered += 1;
+                    }
                 }
             }
             // ADR-0112: every position the broker charged and no layout could decode is debited
@@ -2741,7 +2849,8 @@ impl ConsumerState {
         Ok(outcome)
     }
 
-    /// Route an [`IncomingMessage`] to the queue or the DLQ pending list. Returns the
+    /// Route an [`IncomingMessage`] to the queue or the DLQ pending list, or discard it when a
+    /// re-attach made the broker repeat it (ADR-0167). Returns the
     /// `DeliverOutcome::Delivered` count. `now` is the caller-supplied monotonic
     /// timestamp used by the ack-timeout tracker so the sans-io state machine never
     /// reaches for its own clock.
@@ -2752,6 +2861,14 @@ impl ConsumerState {
         now: std::time::Instant,
     ) -> DeliverOutcome {
         let payload_len = msg.payload.len();
+        if self
+            .resume
+            .as_mut()
+            .is_some_and(|resume| !resume.admits(&msg.message_id))
+        {
+            self.discard_resent(1);
+            return DeliverOutcome::Dropped;
+        }
         // Issue #349: `classify_and_queue` is called exactly once per
         // broker dispatch unit — once for a plain message, once per batch
         // member (the `deliver` batch loop), and once for the chunk-
@@ -2765,9 +2882,10 @@ impl ConsumerState {
         if self.max_redeliver_count > 0 && redelivery > self.max_redeliver_count {
             // Issue #437: a unit the broker charged is refunded to the flow
             // ledger the moment the client decides it will never be popped.
-            // All five refund sites follow that one rule — `pop_message`, the
+            // All six refund sites follow that one rule — `pop_message`, the
             // incomplete-chunk buffer, `record_marker_consumed`, the undecodable
-            // batch members (ADR-0112), and this branch — and it mirrors
+            // batch members (ADR-0112), `discard_resent` (ADR-0167), and this
+            // branch — and it mirrors
             // `ConsumerImpl.messageReceived`, which
             // calls `increaseAvailablePermits(cnx)` straight after it skips an
             // over-redelivered message, and `receiveIndividualMessagesFromBatch`,
@@ -2835,6 +2953,8 @@ impl ConsumerState {
     /// already-zeroed mirrors, so it folds what they recorded since the freeze into the
     /// snapshot instead.
     pub fn begin_seek(&mut self, request_id: RequestId) {
+        // The queue may never come back: a consumer torn down mid-seek re-attaches without it.
+        self.note_queue_dropped();
         if self.pending_seek.is_none() {
             self.seek_rollback = Some(SeekRollback {
                 queue: std::mem::take(&mut self.queue),
@@ -2911,6 +3031,9 @@ impl ConsumerState {
     /// - Without one the consumer was torn down broker-side mid-seek and there is nothing to
     ///   restore: the caller must re-attach it ([`SeekRejection::ConsumerLost`]).
     pub(crate) fn seek_rejected(&mut self, request_id: RequestId) -> SeekRejection {
+        if let Some(resume) = self.resume.as_mut() {
+            resume.seek_failed(request_id);
+        }
         if self.pending_seek != Some(request_id) {
             return SeekRejection::Superseded;
         }
