@@ -4137,7 +4137,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn event_waiter_registers_before_returning_pending() {
         let shared = ConnectionShared::new(ConnectionConfig::default());
-        let mut future = Box::pin(EventWaitFut {
+        let mut future = std::pin::pin!(EventWaitFut {
             shared: shared.clone(),
             matcher: EventMatcher::ProducerReady(magnetar_proto::ProducerHandle(42)),
             notification: None,
@@ -4170,12 +4170,12 @@ mod tests {
             pb::ServerError::AuthorizationError,
             "second producer denied",
         );
-        let mut first_waiter = Box::pin(EventWaitFut {
+        let mut first_waiter = std::pin::pin!(EventWaitFut {
             shared: shared.clone(),
             matcher: EventMatcher::ProducerReady(first),
             notification: None,
         });
-        let mut second_waiter = Box::pin(EventWaitFut {
+        let mut second_waiter = std::pin::pin!(EventWaitFut {
             shared,
             matcher: EventMatcher::ProducerReady(second),
             notification: None,
@@ -4197,7 +4197,7 @@ mod tests {
             subscription: "pending-waiter-registration".to_owned(),
             ..Default::default()
         });
-        let mut future = Box::pin(EventWaitFut {
+        let mut future = std::pin::pin!(EventWaitFut {
             shared: shared.clone(),
             matcher: EventMatcher::SubscribeAcked(handle, true, None),
             notification: None,
@@ -4232,12 +4232,12 @@ mod tests {
             pb::ServerError::AuthorizationError,
             "second consumer denied",
         );
-        let mut first_waiter = Box::pin(EventWaitFut {
+        let mut first_waiter = std::pin::pin!(EventWaitFut {
             shared: shared.clone(),
             matcher: EventMatcher::SubscribeAcked(first, true, None),
             notification: None,
         });
-        let mut second_waiter = Box::pin(EventWaitFut {
+        let mut second_waiter = std::pin::pin!(EventWaitFut {
             shared,
             matcher: EventMatcher::SubscribeAcked(second, true, None),
             notification: None,
@@ -4276,7 +4276,7 @@ mod tests {
             .lock()
             .handle_bytes(Instant::now(), &frame)
             .expect("handle CommandSuccess");
-        let mut initial_waiter = Box::pin(EventWaitFut {
+        let mut initial_waiter = std::pin::pin!(EventWaitFut {
             shared: shared.clone(),
             matcher: EventMatcher::SubscribeAcked(handle, true, None),
             notification: None,
@@ -4332,7 +4332,7 @@ mod tests {
                 "an older background ack must not release seek flow"
             );
         }
-        let mut seek_waiter = Box::pin(EventWaitFut {
+        let mut seek_waiter = std::pin::pin!(EventWaitFut {
             shared: shared.clone(),
             matcher: EventMatcher::SubscribeAcked(handle, false, Some(seek_request_id)),
             notification: None,
@@ -4426,7 +4426,7 @@ mod tests {
             .lock()
             .resubscribe_consumer_after_seek(handle)
             .expect("retry-owned seek subscribe");
-        let mut retry_waiter = Box::pin(EventWaitFut {
+        let mut retry_waiter = std::pin::pin!(EventWaitFut {
             shared: shared.clone(),
             matcher: EventMatcher::SubscribeAcked(handle, false, Some(retry_waiter_id)),
             notification: None,
@@ -4617,7 +4617,7 @@ mod tests {
                 .expect("handle CommandSuccess");
             conn.reset();
         }
-        let mut initial_waiter = Box::pin(EventWaitFut {
+        let mut initial_waiter = std::pin::pin!(EventWaitFut {
             shared: shared.clone(),
             matcher: EventMatcher::SubscribeAcked(handle, true, None),
             notification: None,
@@ -4671,7 +4671,7 @@ mod tests {
             initial_waiter.as_mut().poll(&mut cx),
             Poll::Ready(Ok(()))
         ));
-        let mut reattach_waiter = Box::pin(EventWaitFut {
+        let mut reattach_waiter = std::pin::pin!(EventWaitFut {
             shared,
             matcher: EventMatcher::SubscribeAcked(handle, false, None),
             notification: None,
@@ -4973,7 +4973,7 @@ mod tests {
         let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
         let waker = std::task::Waker::from(counter.clone());
         let mut cx = Context::from_waker(&waker);
-        let mut fut = Box::pin(wait_connected(shared.clone()));
+        let mut fut = std::pin::pin!(wait_connected(shared.clone()));
 
         assert!(
             fut.as_mut().poll(&mut cx).is_pending(),

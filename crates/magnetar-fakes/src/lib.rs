@@ -145,104 +145,6 @@ impl FrameRecorder {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use magnetar_proto::{ConnectionConfig, encode_command, pb};
-
-    use super::*;
-
-    fn fresh_conn() -> Connection {
-        Connection::new(
-            ConnectionConfig::default(),
-            std::sync::Arc::new(std::time::SystemTime::now),
-        )
-    }
-
-    fn handshake_response_bytes() -> bytes::BytesMut {
-        let cmd = pb::BaseCommand {
-            r#type: pb::base_command::Type::Connected as i32,
-            connected: Some(pb::CommandConnected {
-                server_version: "magnetar-test".to_owned(),
-                protocol_version: Some(magnetar_proto::SUPPORTED_PROTOCOL_VERSION),
-                max_message_size: Some(5 * 1024 * 1024),
-                feature_flags: Some(pb::FeatureFlags::default()),
-            }),
-            ..Default::default()
-        };
-        let mut buf = bytes::BytesMut::new();
-        encode_command(&mut buf, &cmd).expect("encode CommandConnected");
-        buf
-    }
-
-    #[test]
-    fn fake_can_be_constructed() {
-        let _ = BrokerFake::new();
-    }
-
-    #[test]
-    fn recorder_drains_post_begin_handshake_connect_frame() {
-        let mut conn = fresh_conn();
-        conn.begin_handshake().expect("handshake");
-        let mut rec = FrameRecorder::new();
-        let frames = rec.drain(&mut conn).expect("drain ok");
-        assert_eq!(
-            frames.len(),
-            1,
-            "begin_handshake emits exactly one Connect frame"
-        );
-        let recorded = &frames[0];
-        assert_eq!(
-            recorded.frame.command.r#type,
-            pb::base_command::Type::Connect as i32,
-            "first frame is CommandConnect"
-        );
-        assert!(recorded.wire_len > 0);
-        assert!(
-            rec.is_empty(),
-            "no leftover trailing bytes after a clean drain"
-        );
-    }
-
-    #[test]
-    fn recorder_returns_empty_for_quiet_connection() {
-        let mut conn = fresh_conn();
-        // Pre-handshake: the connection hasn't queued any bytes yet.
-        let mut rec = FrameRecorder::new();
-        let frames = rec.drain(&mut conn).expect("drain ok");
-        assert!(frames.is_empty(), "no frames before begin_handshake");
-        assert!(rec.is_empty());
-    }
-
-    #[test]
-    fn recorder_handles_multiple_frames_in_one_drain() {
-        // Drive handshake to Connected, then queue two lookups so the
-        // outbound carries both in one drain.
-        let mut conn = fresh_conn();
-        conn.begin_handshake().expect("handshake");
-        let resp = handshake_response_bytes();
-        conn.handle_bytes(std::time::Instant::now(), &resp)
-            .expect("connected");
-        let _ = conn.poll_event();
-        // First drain takes the Connect frame off the wire.
-        let mut rec = FrameRecorder::new();
-        let first = rec.drain(&mut conn).expect("drain 1 ok");
-        assert_eq!(first.len(), 1, "first drain: only CommandConnect");
-        // Queue two lookups; both should appear in the next drain.
-        conn.lookup("persistent://public/default/r1", false);
-        conn.lookup("persistent://public/default/r2", false);
-        let second = rec.drain(&mut conn).expect("drain 2 ok");
-        assert_eq!(second.len(), 2, "second drain: both lookups");
-        assert_eq!(
-            second[0].frame.command.r#type,
-            pb::base_command::Type::Lookup as i32
-        );
-        assert_eq!(
-            second[1].frame.command.r#type,
-            pb::base_command::Type::Lookup as i32
-        );
-    }
-}
-
 // ---------------------------------------------------------------------------
 // PIP-460 scalable topics (ADR-0093, experimental). Scripted controller-broker
 // fake — replies to `CommandScalableTopicLookup` with the initial layout, then
@@ -442,5 +344,103 @@ impl ScriptedScalableBroker {
             child_four,
             merged,
         ])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use magnetar_proto::{ConnectionConfig, encode_command, pb};
+
+    use super::*;
+
+    fn fresh_conn() -> Connection {
+        Connection::new(
+            ConnectionConfig::default(),
+            std::sync::Arc::new(std::time::SystemTime::now),
+        )
+    }
+
+    fn handshake_response_bytes() -> bytes::BytesMut {
+        let cmd = pb::BaseCommand {
+            r#type: pb::base_command::Type::Connected as i32,
+            connected: Some(pb::CommandConnected {
+                server_version: "magnetar-test".to_owned(),
+                protocol_version: Some(magnetar_proto::SUPPORTED_PROTOCOL_VERSION),
+                max_message_size: Some(5 * 1024 * 1024),
+                feature_flags: Some(pb::FeatureFlags::default()),
+            }),
+            ..Default::default()
+        };
+        let mut buf = bytes::BytesMut::new();
+        encode_command(&mut buf, &cmd).expect("encode CommandConnected");
+        buf
+    }
+
+    #[test]
+    fn fake_can_be_constructed() {
+        let _ = BrokerFake::new();
+    }
+
+    #[test]
+    fn recorder_drains_post_begin_handshake_connect_frame() {
+        let mut conn = fresh_conn();
+        conn.begin_handshake().expect("handshake");
+        let mut rec = FrameRecorder::new();
+        let frames = rec.drain(&mut conn).expect("drain ok");
+        assert_eq!(
+            frames.len(),
+            1,
+            "begin_handshake emits exactly one Connect frame"
+        );
+        let recorded = &frames[0];
+        assert_eq!(
+            recorded.frame.command.r#type,
+            pb::base_command::Type::Connect as i32,
+            "first frame is CommandConnect"
+        );
+        assert!(recorded.wire_len > 0);
+        assert!(
+            rec.is_empty(),
+            "no leftover trailing bytes after a clean drain"
+        );
+    }
+
+    #[test]
+    fn recorder_returns_empty_for_quiet_connection() {
+        let mut conn = fresh_conn();
+        // Pre-handshake: the connection hasn't queued any bytes yet.
+        let mut rec = FrameRecorder::new();
+        let frames = rec.drain(&mut conn).expect("drain ok");
+        assert!(frames.is_empty(), "no frames before begin_handshake");
+        assert!(rec.is_empty());
+    }
+
+    #[test]
+    fn recorder_handles_multiple_frames_in_one_drain() {
+        // Drive handshake to Connected, then queue two lookups so the
+        // outbound carries both in one drain.
+        let mut conn = fresh_conn();
+        conn.begin_handshake().expect("handshake");
+        let resp = handshake_response_bytes();
+        conn.handle_bytes(std::time::Instant::now(), &resp)
+            .expect("connected");
+        let _ = conn.poll_event();
+        // First drain takes the Connect frame off the wire.
+        let mut rec = FrameRecorder::new();
+        let first = rec.drain(&mut conn).expect("drain 1 ok");
+        assert_eq!(first.len(), 1, "first drain: only CommandConnect");
+        // Queue two lookups; both should appear in the next drain.
+        conn.lookup("persistent://public/default/r1", false);
+        conn.lookup("persistent://public/default/r2", false);
+        let second = rec.drain(&mut conn).expect("drain 2 ok");
+        assert_eq!(second.len(), 2, "second drain: both lookups");
+        assert_eq!(
+            second[0].frame.command.r#type,
+            pb::base_command::Type::Lookup as i32
+        );
+        assert_eq!(
+            second[1].frame.command.r#type,
+            pb::base_command::Type::Lookup as i32
+        );
     }
 }

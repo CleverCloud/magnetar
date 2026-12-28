@@ -105,7 +105,7 @@ fn handle_frame(frame: &magnetar_proto::Frame, out: &mut BytesMut) {
 }
 
 async fn assert_lookup_deadline(client: &Client<TokioProviders>) {
-    let mut deadline = Box::pin(tokio::time::sleep(Duration::from_millis(20)));
+    let mut deadline = std::pin::pin!(tokio::time::sleep(Duration::from_millis(20)));
     let mut last_broker_error = None;
     let error = client
         .lookup_topic_with_operation_deadline(
@@ -124,7 +124,7 @@ async fn assert_lookup_deadline(client: &Client<TokioProviders>) {
 }
 
 async fn assert_metadata_deadlines(client: &Client<TokioProviders>) {
-    let mut expired = Box::pin(async {});
+    let mut expired = std::pin::pin!(async {});
     let mut last_broker_error = None;
     let preflight_error = client
         .partitioned_topic_metadata_with_operation_deadline(
@@ -140,7 +140,7 @@ async fn assert_metadata_deadlines(client: &Client<TokioProviders>) {
         "unexpected metadata preflight error: {preflight_error:?}"
     );
 
-    let mut deadline = Box::pin(tokio::time::sleep(Duration::from_millis(20)));
+    let mut deadline = std::pin::pin!(tokio::time::sleep(Duration::from_millis(20)));
     let mut last_broker_error = None;
     let error = client
         .partitioned_topic_metadata_with_operation_deadline(
@@ -158,7 +158,7 @@ async fn assert_metadata_deadlines(client: &Client<TokioProviders>) {
 }
 
 async fn assert_watcher_deadlines_and_cancellation(client: &Client<TokioProviders>) {
-    let mut expired = Box::pin(async {});
+    let mut expired = std::pin::pin!(async {});
     let mut last_broker_error = None;
     let preflight_error = client
         .watch_topic_list_with_operation_deadline(
@@ -175,7 +175,7 @@ async fn assert_watcher_deadlines_and_cancellation(client: &Client<TokioProvider
         "unexpected watcher preflight error: {preflight_error:?}"
     );
 
-    let mut deadline = Box::pin(tokio::time::sleep(Duration::from_millis(20)));
+    let mut deadline = std::pin::pin!(tokio::time::sleep(Duration::from_millis(20)));
     let mut last_broker_error = None;
     let error = client
         .watch_topic_list_with_operation_deadline(

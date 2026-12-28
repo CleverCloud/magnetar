@@ -320,7 +320,7 @@ async fn tokio_expired_deadline_does_not_enqueue_lookup() {
     let client = Client::connect(&url, ConnectionConfig::default())
         .await
         .expect("connect ok");
-    let mut deadline = Box::pin(async {});
+    let mut deadline = std::pin::pin!(async {});
     let mut last_broker_error = None;
 
     let err = client

@@ -9,7 +9,7 @@
 //! pure and deterministic (ADR-0053).
 //!
 //! On the consumer side, call
-//! [`extract_context`](crate::otel::extract_context) to recover the parent
+//! [`crate::otel::extract_context`] to recover the parent
 //! context from a received message and
 //! [`attach`](opentelemetry::Context::attach) it before processing:
 //!
@@ -29,14 +29,14 @@
 //! When this feature is enabled, the property names `traceparent` and
 //! `tracestate` (and any other keys written by a composite or baggage
 //! propagator) are reserved for propagation.
-//! Setting them manually on an [`OutgoingMessage`]
+//! Setting them manually on an [`OutgoingMessage`](crate::OutgoingMessage)
 //! will be silently overwritten at send time.
 //!
 //! # Retry and dead-letter paths
 //!
 //! `traceparent` / `tracestate` are also re-injected on the retry-letter
 //! (`reconsume_later`) and DLQ (`republish_dead_letters`) paths of the tokio
-//! [`TypedConsumer`]: when the retrying/republishing
+//! [`TypedConsumer`](crate::TypedConsumer): when the retrying/republishing
 //! consumer has an **active span**, its context replaces the inbound trace on
 //! the republished copy, while the original trace stays reachable through the
 //! `REAL_TOPIC` / `ORIGINAL_MESSAGE_ID` correlation properties (ADR-0053 §D2).
@@ -44,9 +44,9 @@
 //! installed propagator) nothing is written, so the inbound trace is left
 //! intact — attach the consumer's span before calling these methods (the
 //! examples show this), exactly as on the producer send path.
-//! The generic [`MultiTopicsConsumer`] retry path is
+//! The generic [`MultiTopicsConsumer`](crate::MultiTopicsConsumer) retry path is
 //! engine-agnostic (it must stay deterministic for the moonpool engine) and does
-//! **not** auto-inject; call [`inject_context`](crate::otel::inject_context)
+//! **not** auto-inject; call [`crate::otel::inject_context`]
 //! into the custom properties yourself there.
 //!
 //! # Security — treat inbound trace context as untrusted
@@ -62,8 +62,8 @@
 //!   remote-sampled parents, or strip the inbound `sampled` bit at the trust boundary before
 //!   [`attach`](opentelemetry::Context::attach)ing.
 //! - **Inflate `tracestate`**. The Rust propagator does not enforce the W3C 32-member limit, so
-//!   [`extract_context`](crate::otel::extract_context) defensively truncates over-long `tracestate`
-//!   (right-most members dropped) before parsing (ADR-0053 §E1).
+//!   [`crate::otel::extract_context`] defensively truncates over-long `tracestate` (right-most
+//!   members dropped) before parsing (ADR-0053 §E1).
 
 use magnetar_proto::pb;
 use opentelemetry::propagation::{Extractor, Injector};

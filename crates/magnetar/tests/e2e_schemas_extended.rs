@@ -112,7 +112,7 @@ async fn e2e_schema_avro_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// KeyValue<String, Int32> in `Inline` encoding. Mirrors Java
+/// `KeyValue<String, Int32>` in `Inline` encoding. Mirrors Java
 /// `KeyValueSchema.of(Schema.STRING, Schema.INT32, KeyValueEncodingType.INLINE)`.
 ///
 /// `Separated` mode is intentionally NOT exercised here: per the in-tree

@@ -297,7 +297,7 @@ impl SegmentSubscriber {
         subscription: String,
     ) -> Result<(), ClientError> {
         self.bootstrap.fail_if_no_driver()?;
-        let mut deadline = Box::pin(tokio::time::sleep(self.operation_timeout));
+        let mut deadline = std::pin::pin!(tokio::time::sleep(self.operation_timeout));
         let request_id = {
             let mut conn = self.bootstrap.inner.lock();
             conn.add_subscription_to_txn(txn_id, subscription, topic)

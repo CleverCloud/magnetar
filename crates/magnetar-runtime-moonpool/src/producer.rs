@@ -1474,7 +1474,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn producer_ready_waiter_registers_before_returning_pending() {
         let shared = ConnectionShared::new(ConnectionConfig::default());
-        let mut future = Box::pin(super::ProducerReadyFut {
+        let mut future = std::pin::pin!(super::ProducerReadyFut {
             shared: shared.clone(),
             handle: ProducerHandle(42),
             notification: None,
@@ -1517,12 +1517,12 @@ mod tests {
             .lock()
             .handle_bytes(Instant::now(), &frame)
             .expect("handle CommandError");
-        let mut first_waiter = Box::pin(super::ProducerReadyFut {
+        let mut first_waiter = std::pin::pin!(super::ProducerReadyFut {
             shared: shared.clone(),
             handle: first,
             notification: None,
         });
-        let mut second_waiter = Box::pin(super::ProducerReadyFut {
+        let mut second_waiter = std::pin::pin!(super::ProducerReadyFut {
             shared,
             handle: second,
             notification: None,
@@ -2125,7 +2125,7 @@ mod tests {
         // with no ambient Tokio runtime. A producer-open waiter must therefore
         // be able to park without spawning a Tokio helper task.
         let pending_shared = ConnectionShared::new(ConnectionConfig::default());
-        let mut future = Box::pin(super::wait_producer_ready(
+        let mut future = std::pin::pin!(super::wait_producer_ready(
             &pending_shared,
             ProducerHandle(0),
         ));
@@ -2173,7 +2173,7 @@ mod tests {
         }
         futures::executor::block_on(super::wait_producer_ready(&shared, first))
             .expect("first producer becomes ready");
-        let mut second_wait = Box::pin(super::wait_producer_ready(&shared, second));
+        let mut second_wait = std::pin::pin!(super::wait_producer_ready(&shared, second));
         assert!(
             matches!(second_wait.as_mut().poll(&mut cx), Poll::Ready(Ok(()))),
             "first waiter must leave the second producer's event queued"

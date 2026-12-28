@@ -810,7 +810,7 @@ mod tests {
         let wake_counter = Arc::new(CountingWake::default());
         let waker = Waker::from(Arc::clone(&wake_counter));
         let mut context = Context::from_waker(&waker);
-        let mut end_wait = Box::pin(EndWait {
+        let mut end_wait = std::pin::pin!(EndWait {
             entry: Arc::clone(&entry),
             txn_id,
             decision: Some(carried),

@@ -314,7 +314,7 @@ impl<P: Providers + Send + Sync> SegmentSubscriber<P> {
     ) -> Result<(), ClientError> {
         self.bootstrap.fail_if_no_driver()?;
         let sleep = (self.sleep_provider)(self.operation_timeout);
-        let mut deadline = Box::pin(async move {
+        let mut deadline = std::pin::pin!(async move {
             let _ = sleep.await;
         });
         let request_id = {

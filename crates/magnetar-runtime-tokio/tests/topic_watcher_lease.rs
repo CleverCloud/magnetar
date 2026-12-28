@@ -304,7 +304,7 @@ async fn a_watch_that_hits_its_deadline_is_closed_once() {
     // A deadline that is not ready at the readiness check before the registration is staged (its
     // first poll yields) and is ready at the first poll of the call's select, which polls the
     // deadline branch first: the registration is on the wire and the call gives up on it.
-    let mut deadline = Box::pin(async {
+    let mut deadline = std::pin::pin!(async {
         tokio::task::yield_now().await;
     });
     let mut last_broker_error = None;

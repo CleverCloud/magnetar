@@ -68,7 +68,7 @@ macro_rules! scenario {
         let _ = commands(&mut shared.inner.lock());
         let mut cx = Context::from_waker(Waker::noop());
         {
-            let mut future = Box::pin(consumer.unsubscribe(false));
+            let mut future = std::pin::pin!(consumer.unsubscribe(false));
             assert!(matches!(future.as_mut().poll(&mut cx), Poll::Pending));
         }
         drop(consumer);

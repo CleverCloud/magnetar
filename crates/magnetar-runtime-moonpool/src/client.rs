@@ -3336,7 +3336,7 @@ mod tests {
             crate::tokio_sleep_provider(),
             crate::tokio_task_spawner(),
         );
-        let mut deadline = Box::pin(std::future::pending::<()>());
+        let mut deadline = std::pin::pin!(std::future::pending::<()>());
         let mut retry_state = LookupRetryState::default();
         let mut last_broker_error = None;
         let mut lookup = Box::pin(client.routing.issue_lookup_on(

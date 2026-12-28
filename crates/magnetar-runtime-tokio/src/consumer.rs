@@ -2930,7 +2930,7 @@ mod tests {
         assert_eq!(consumer_id, consumer.handle().0);
         let first_wake = Arc::new(CountingWake(AtomicUsize::new(0)));
         let second_wake = Arc::new(CountingWake(AtomicUsize::new(0)));
-        let mut replacement = Box::pin(ConsumerCloseFut {
+        let mut replacement = std::pin::pin!(ConsumerCloseFut {
             slot: consumer.slot.clone(),
             slab_key: None,
         });
@@ -2984,7 +2984,7 @@ mod tests {
             .expect("surviving close task")
             .expect("surviving close succeeds");
         assert!(consumer.slot.state.lock().close_waiters.is_empty());
-        let mut cached = Box::pin(consumer.close());
+        let mut cached = std::pin::pin!(consumer.close());
         assert!(matches!(
             cached.as_mut().poll(&mut context),
             Poll::Ready(Ok(()))
@@ -2992,8 +2992,8 @@ mod tests {
         assert!(shared.inner.lock().poll_transmit().is_empty());
 
         let consumer = make_consumer("close-error");
-        let mut close = Box::pin(consumer.clone().close());
-        let mut other_close = Box::pin(consumer.clone().close());
+        let mut close = std::pin::pin!(consumer.clone().close());
+        let mut other_close = std::pin::pin!(consumer.clone().close());
         assert!(matches!(close.as_mut().poll(&mut context), Poll::Pending));
         assert!(matches!(
             other_close.as_mut().poll(&mut context),
@@ -3031,7 +3031,7 @@ mod tests {
             Poll::Ready(Err(ClientError::Broker { code, message }))
                 if code == pb::ServerError::ServiceNotReady as i32 && message == "close rejected"
         ));
-        let mut cached_error = Box::pin(consumer.clone().close());
+        let mut cached_error = std::pin::pin!(consumer.clone().close());
         assert!(matches!(
             cached_error.as_mut().poll(&mut context),
             Poll::Ready(Err(ClientError::Broker { code, message }))
@@ -3054,8 +3054,8 @@ mod tests {
         );
 
         let consumer = make_consumer("close-terminal");
-        let mut close = Box::pin(consumer.clone().close());
-        let mut other_close = Box::pin(consumer.clone().close());
+        let mut close = std::pin::pin!(consumer.clone().close());
+        let mut other_close = std::pin::pin!(consumer.clone().close());
         assert!(matches!(close.as_mut().poll(&mut context), Poll::Pending));
         assert!(matches!(
             other_close.as_mut().poll(&mut context),
@@ -3071,7 +3071,7 @@ mod tests {
             other_close.as_mut().poll(&mut context),
             Poll::Ready(Err(ClientError::PeerClosed))
         ));
-        let mut cached_terminal = Box::pin(consumer.close());
+        let mut cached_terminal = std::pin::pin!(consumer.close());
         assert!(matches!(
             cached_terminal.as_mut().poll(&mut context),
             Poll::Ready(Err(ClientError::PeerClosed))
@@ -3185,7 +3185,7 @@ mod tests {
         assert_eq!(wire.request_id, request_id);
         assert_eq!(bytes.as_ref(), [] as [u8; 0]);
         {
-            let mut unsubscribe = Box::pin(survivor.unsubscribe(false));
+            let mut unsubscribe = std::pin::pin!(survivor.unsubscribe(false));
             assert!(matches!(
                 unsubscribe.as_mut().poll(&mut context),
                 Poll::Ready(Err(ClientError::Other(message))) if message == "close in progress"
@@ -3218,7 +3218,7 @@ mod tests {
         ));
         drop(close);
         {
-            let mut unsubscribe = Box::pin(survivor.unsubscribe(false));
+            let mut unsubscribe = std::pin::pin!(survivor.unsubscribe(false));
             assert!(matches!(
                 unsubscribe.as_mut().poll(&mut context),
                 Poll::Ready(Err(ClientError::Other(message))) if message == "consumer closed"
@@ -5574,7 +5574,7 @@ mod tests {
         let waker = std::task::Waker::from(wake.clone());
         let mut cx = Context::from_waker(&waker);
         // The empty queue parks the receive on the per-consumer waker slab.
-        let mut parked = Box::pin(consumer.receive());
+        let mut parked = std::pin::pin!(consumer.receive());
         assert!(parked.as_mut().poll(&mut cx).is_pending());
         assert_eq!(wake.0.load(Ordering::SeqCst), 0);
         // Parking a failure drains the slab and wakes the receive.
@@ -5591,7 +5591,7 @@ mod tests {
             other => panic!("the woken receive must resolve with the parked failure: {other:?}"),
         }
         // The failure was taken: a further receive parks again instead of repeating it.
-        let mut again = Box::pin(consumer.receive());
+        let mut again = std::pin::pin!(consumer.receive());
         assert!(again.as_mut().poll(&mut cx).is_pending());
     }
 
@@ -5682,7 +5682,7 @@ mod tests {
         let wake = Arc::new(CountingWake(AtomicUsize::new(0)));
         let waker = std::task::Waker::from(wake.clone());
         let mut cx = Context::from_waker(&waker);
-        let mut parked = Box::pin(consumer.receive());
+        let mut parked = std::pin::pin!(consumer.receive());
         assert!(parked.as_mut().poll(&mut cx).is_pending());
         consumer.resume();
         // A runtime re-polls a future exactly when its waker fired.

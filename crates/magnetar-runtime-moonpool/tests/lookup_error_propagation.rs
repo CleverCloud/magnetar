@@ -706,7 +706,7 @@ impl Workload for ControlledAttachmentDeadlineClient {
 
         for ready_on in [4, 5] {
             let polls = Arc::new(AtomicUsize::new(0));
-            let mut deadline = Box::pin(ReadyOnPoll {
+            let mut deadline = std::pin::pin!(ReadyOnPoll {
                 ready_on,
                 polls: polls.clone(),
             });
@@ -729,7 +729,7 @@ impl Workload for ControlledAttachmentDeadlineClient {
 
         for ready_on in [4, 5] {
             let polls = Arc::new(AtomicUsize::new(0));
-            let mut deadline = Box::pin(ReadyOnPoll {
+            let mut deadline = std::pin::pin!(ReadyOnPoll {
                 ready_on,
                 polls: polls.clone(),
             });
@@ -841,7 +841,7 @@ impl Workload for ExpiredDeadlineClient {
         let client = Client::connect_plain(&engine, &addr, ConnectionConfig::default())
             .await
             .map_err(|err| SimulationError::InvalidState(format!("connect: {err}")))?;
-        let mut deadline = Box::pin(async {});
+        let mut deadline = std::pin::pin!(async {});
         let mut last_broker_error = None;
         let result = client
             .lookup_topic_with_operation_deadline(
