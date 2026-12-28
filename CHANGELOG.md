@@ -6,9 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.4.2] - 2026-12-28
+
 ### Fixed
 
-- A `Reader`, a `TableView` and any non-durable `Exclusive` or `Failover` consumer no longer lose messages when they re-attach after a reconnect, a topic unload or a move to another broker ([#958](https://github.com/CleverCloud/magnetar/issues/958), [ADR-0167](specs/adr/0167-resume-a-non-durable-ordered-consumer-behind-its-last-message.md)).
+- A `Reader`, a `TableView` and any non-durable `Exclusive` or `Failover` consumer no longer lose messages when they re-attach after a reconnect, a topic unload or a move to another broker ([#958](https://github.com/CleverCloud/magnetar/issues/958), [#959](https://github.com/CleverCloud/magnetar/pull/959), [ADR-0167](specs/adr/0167-resume-a-non-durable-ordered-consumer-behind-its-last-message.md)).
   They used to re-send their original start position, so one that started at the latest message, the default, silently skipped everything published since its last message, and its prefetched messages too.
   They now resume behind the last message handed to the application, or at the target of the last seek, and discard what the broker repeats.
   A consumer that started at the earliest message or at an explicit id therefore no longer reads everything again after a reconnect, and a message waiting for redelivery at that moment is not sent again, as with the Java client.
@@ -18,6 +20,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   The broker applied it again on every re-attach, overriding the position the consumer resumed from.
 - Such a consumer no longer receives messages twice after an awaited seek.
   Both engines asked for a redelivery right after re-attaching it, and the broker answered by sending again what it had just sent.
+- A send issued just after the driver of a plain connection stopped now fails with `PeerClosed`, on both Tokio and Moonpool.
+  It could be reported as `Closed`, as if the application had closed the producer ([#956](https://github.com/CleverCloud/magnetar/issues/956), [#957](https://github.com/CleverCloud/magnetar/pull/957), [ADR-0166](specs/adr/0166-classify-a-send-rejected-behind-the-terminal-sweep-as-peer-closed.md)).
 
 ## [2.4.1] - 2026-12-17
 
@@ -1630,7 +1634,8 @@ See the [parity matrix](README.md#java-client-parity-matrix) for the per-feature
 - Exposed `tls_allow_insecure_connection` and `tls_hostname_verification_enable` for Java parity, and cleared cargo-audit advisories (`time` 0.3.45 CVE, `rustls-pemfile` unmaintained).
   (2a9fafb, abc7aad)
 
-[Unreleased]: https://github.com/CleverCloud/magnetar/compare/v2.4.1...HEAD
+[Unreleased]: https://github.com/CleverCloud/magnetar/compare/v2.4.2...HEAD
+[2.4.2]: https://github.com/CleverCloud/magnetar/releases/tag/v2.4.2
 [2.4.1]: https://github.com/CleverCloud/magnetar/releases/tag/v2.4.1
 [2.4.0]: https://github.com/CleverCloud/magnetar/releases/tag/v2.4.0
 [2.3.0]: https://github.com/CleverCloud/magnetar/releases/tag/v2.3.0
