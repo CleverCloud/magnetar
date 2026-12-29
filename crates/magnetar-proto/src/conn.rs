@@ -3638,6 +3638,7 @@ impl Connection {
                         let mut producer = slot.state.lock();
                         producer.open_request_id = None;
                         producer.name = Some(ok.producer_name.clone());
+                        producer.topic_epoch = ok.topic_epoch;
                         // The broker's `last_sequence_id` is what it persisted for this
                         // producer name (`-1` with no deduplication state). It can raise
                         // the counter, never lower it: the counter already holds the
@@ -7015,11 +7016,14 @@ impl Connection {
         req: &CreateProducerRequest,
     ) -> RequestId {
         let request_id = self.alloc_request_id();
-        let epoch = self
+        let (epoch, topic_epoch) = self
             .producers
             .get(&handle)
-            .map(|slot| slot.state.lock().epoch)
-            .unwrap_or(0);
+            .map(|slot| {
+                let producer = slot.state.lock();
+                (producer.epoch, producer.topic_epoch)
+            })
+            .unwrap_or_default();
         let producer_metadata: Vec<pb::KeyValue> = req
             .producer_metadata
             .iter()
@@ -7042,7 +7046,7 @@ impl Connection {
             epoch: if epoch == 0 { None } else { Some(epoch) },
             user_provided_producer_name: Some(req.producer_name.is_some()),
             producer_access_mode: Some(req.access_mode as i32),
-            topic_epoch: None,
+            topic_epoch,
             txn_enabled: None,
             initial_subscription_name: None,
         };
@@ -13367,6 +13371,11 @@ mod conn_state_tests {
     /// tests needs this step before SEND frames may reach the wire, mirroring
     /// the real protocol (Java `ProducerImpl#handleProducerSuccess`).
     fn ack_producer_success(conn: &mut Connection, request_id: u64) {
+        ack_producer_success_at(conn, request_id, None);
+    }
+
+    /// [`ack_producer_success`] at the topic epoch the broker reports.
+    fn ack_producer_success_at(conn: &mut Connection, request_id: u64, topic_epoch: Option<u64>) {
         let cmd = pb::BaseCommand {
             r#type: pb::base_command::Type::ProducerSuccess as i32,
             producer_success: Some(pb::CommandProducerSuccess {
@@ -13374,7 +13383,7 @@ mod conn_state_tests {
                 producer_name: "p-test".to_owned(),
                 last_sequence_id: Some(-1),
                 schema_version: None,
-                topic_epoch: None,
+                topic_epoch,
                 producer_ready: Some(true),
             }),
             ..Default::default()
@@ -24258,6 +24267,66 @@ mod conn_state_tests {
                 .broker_ready,
             "ProducerSuccess re-opens the drain gate"
         );
+    }
+
+    /// `topic_epoch` of the only `CommandProducer` waiting on the wire.
+    fn topic_epoch_of_the_open(conn: &mut Connection) -> Option<u64> {
+        let commands = drain_outbound_commands(conn);
+        let opens: Vec<_> = commands
+            .iter()
+            .filter_map(|c| c.producer.as_ref())
+            .collect();
+        assert_eq!(opens.len(), 1, "exactly one CommandProducer");
+        opens[0].topic_epoch
+    }
+
+    /// ADR-0168: the first open carries no topic epoch, and every later one (in-place
+    /// re-attach, retry after a rejection, rebuild on a new session) carries the epoch of the
+    /// last `CommandProducerSuccess`. Without it the broker cannot tell a stale exclusive
+    /// producer from a new one and lets it take the topic back from its successor.
+    #[test]
+    fn every_reattach_sends_back_the_topic_epoch_of_the_last_success() {
+        let mut conn = Connection::new(
+            ConnectionConfig::default(),
+            std::sync::Arc::new(std::time::SystemTime::now),
+        );
+        conn.begin_handshake().expect("handshake");
+        conn.handle_bytes(Instant::now(), &handshake_response_bytes())
+            .expect("handle handshake");
+        let _ = drain_outbound_commands(&mut conn);
+        let open = conn.peek_next_request_id_for_test();
+        let handle = conn.create_producer(CreateProducerRequest {
+            topic: "persistent://public/default/topic-epoch".to_owned(),
+            access_mode: pb::ProducerAccessMode::ExclusiveWithFencing,
+            ..Default::default()
+        });
+        assert_eq!(topic_epoch_of_the_open(&mut conn), None, "first open");
+        ack_producer_success_at(&mut conn, open, Some(4));
+
+        // The broker unloads the topic: the in-place re-attach, then its retry.
+        let reattach = conn.peek_next_request_id_for_test();
+        conn.handle_bytes(Instant::now(), &close_producer_frame(handle, None))
+            .expect("broker close");
+        assert_eq!(topic_epoch_of_the_open(&mut conn), Some(4), "in place");
+        feed_reattach_error(
+            &mut conn,
+            RequestId(reattach),
+            pb::ServerError::ServiceNotReady,
+        );
+        let retry = conn
+            .retry_producer_open_if_current(handle, RequestId(reattach))
+            .expect("the rejected re-attach is retried");
+        assert_eq!(topic_epoch_of_the_open(&mut conn), Some(4), "retry");
+
+        // The broker's latest answer wins, and a new session keeps it.
+        ack_producer_success_at(&mut conn, retry.0, Some(5));
+        conn.reset();
+        conn.begin_handshake().expect("handshake");
+        conn.handle_bytes(Instant::now(), &handshake_response_bytes())
+            .expect("handle handshake");
+        let _ = drain_outbound_commands(&mut conn);
+        assert_eq!(conn.rebuild_producers().len(), 1);
+        assert_eq!(topic_epoch_of_the_open(&mut conn), Some(5), "new session");
     }
 
     /// Handshake + one attached producer on a connection whose `operation_timeout` is

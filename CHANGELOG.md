@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- An exclusive producer that re-attaches after a bundle unload or a reconnect now sends back the topic epoch the broker gave it, as the Java client does ([ADR-0168](specs/adr/0168-send-the-topic-epoch-back-on-every-producer-reattach.md)).
+  Previously, a producer that another `ExclusiveWithFencing` or `Exclusive` producer had replaced in the meantime could take the topic back, and its publishes were acknowledged; it now fails with `ProducerFenced`.
+
 ## [2.4.2] - 2026-12-28
 
 ### Fixed

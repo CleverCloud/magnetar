@@ -20,14 +20,14 @@
 //! real broker's re-attach window is brief; the held-not-ready state and the
 //! skip itself are pinned deterministically by the facade regression.
 //!
-//! Two tests:
+//! Three tests:
 //!
 //! 1. `e2e_producer_partition_unload_reattach` — the regression. 20 publishes across 2 partitions
 //!    after the unload must ALL resolve `Ok`, and no child may report a transport disconnect.
-//! 2. `e2e_producer_exclusive_unload_outcome` — observability only, for an `Exclusive`-access
-//!    single-topic producer. `emit_command_producer` sends `topic_epoch: None` on the re-attach, so
-//!    the broker arbitrates; parity with Java on that path is UNVERIFIED (ADR-0106 § Consequences).
-//!    The outcome is printed, not asserted.
+//! 2. `e2e_producer_exclusive_reattaches_after_unload` — an `Exclusive` producer that nobody
+//!    replaced keeps its topic across an unload.
+//! 3. `e2e_stale_exclusive_producer_cannot_take_the_topic_back` — a producer whose topic another
+//!    one took during the unload is fenced on its re-attach, through the topic epoch (ADR-0168).
 //!
 //! A standalone broker runs the `ModularLoadManager`, so the close carries
 //! `assigned_broker_service_url = None`. The `Some(url)` shape an
@@ -154,14 +154,11 @@ async fn e2e_producer_partition_unload_reattach() -> Result<(), Box<dyn std::err
     Ok(())
 }
 
-/// OBSERVABILITY (issue #451, ADR-0106 § Consequences): the re-attach sends
-/// `topic_epoch: None`, so for an `Exclusive`-access producer the broker
-/// arbitrates and may answer `ProducerFenced`, which terminalizes the slot.
-/// Parity with Java on that path is UNVERIFIED, so the outcome is printed rather
-/// than asserted — the assertion is only that the publish RESOLVES, either way,
-/// instead of hanging.
+/// The re-attach sends back the topic epoch the broker gave this producer. Nobody owned the topic
+/// in between, so the epoch is still current and the producer keeps publishing (ADR-0168).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn e2e_producer_exclusive_unload_outcome() -> Result<(), Box<dyn std::error::Error>> {
+async fn e2e_producer_exclusive_reattaches_after_unload() -> Result<(), Box<dyn std::error::Error>>
+{
     let (service_url, _admin_url, container) = start_pulsar().await?;
     let topic = "persistent://public/default/magnetar-e2e-producer-unload-exclusive";
 
@@ -173,27 +170,89 @@ async fn e2e_producer_exclusive_unload_outcome() -> Result<(), Box<dyn std::erro
     let producer = client
         .producer(topic)
         .access_mode(magnetar::proto::pb::ProducerAccessMode::Exclusive)
-        .send_timeout(Duration::from_secs(10))
+        .send_timeout(Duration::from_secs(20))
         .create()
         .await?;
     producer
         .send(OutgoingMessage::with_payload(b"exclusive-warmup".to_vec()).into())
         .await?;
 
+    // Twice: the second re-attach carries the epoch of the first one's answer.
+    for round in 0..2 {
+        container
+            .exec(["bin/pulsar-admin", "topics", "unload", topic])
+            .await?;
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            producer.send(OutgoingMessage::with_payload(b"exclusive-post-unload".to_vec()).into()),
+        )
+        .await
+        .expect("an Exclusive producer's post-unload publish must RESOLVE, not hang")
+        .unwrap_or_else(|err| panic!("publish refused after unload {round}: {err:?}"));
+    }
+
+    drop(container);
+    Ok(())
+}
+
+/// `ExclusiveWithFencing` promises one writer. The former producer waits out its retry backoff
+/// after the unload while its successor opens the topic; its re-attach must then be refused.
+/// Before ADR-0168 it sent no topic epoch, so the broker took it for a new producer, fenced the
+/// successor out and acknowledged the stale publish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_stale_exclusive_producer_cannot_take_the_topic_back()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (service_url, _admin_url, container) = start_pulsar().await?;
+    let topic = "persistent://public/default/magnetar-e2e-stale-exclusive";
+    let fencing = magnetar::proto::pb::ProducerAccessMode::ExclusiveWithFencing;
+
+    // Longer than the time the successor needs to open the topic.
+    let former_client = PulsarClient::builder()
+        .service_url(service_url.clone())
+        .operation_retry(magnetar::proto::OperationRetryConfig {
+            initial_backoff: Duration::from_secs(10),
+            max_backoff: Duration::from_secs(10),
+            max_retries: Some(8),
+        })
+        .build()
+        .await?;
+    let former = former_client
+        .producer(topic)
+        .access_mode(fencing)
+        .send_timeout(Duration::from_secs(30))
+        .create()
+        .await?;
+    former
+        .send(OutgoingMessage::with_payload(b"former".to_vec()).into())
+        .await?;
+
     container
         .exec(["bin/pulsar-admin", "topics", "unload", topic])
         .await?;
+    let successor_client = PulsarClient::builder()
+        .service_url(service_url)
+        .build()
+        .await?;
+    let successor = successor_client
+        .producer(topic)
+        .access_mode(fencing)
+        .create()
+        .await?;
+    successor
+        .send(OutgoingMessage::with_payload(b"successor".to_vec()).into())
+        .await?;
 
-    let outcome = tokio::time::timeout(
-        Duration::from_secs(30),
-        producer.send(OutgoingMessage::with_payload(b"exclusive-post-unload".to_vec()).into()),
+    // Whatever the timing, a publish of the former producer is never acknowledged again.
+    let stale = tokio::time::timeout(
+        Duration::from_secs(60),
+        former.send(OutgoingMessage::with_payload(b"stale".to_vec()).into()),
     )
     .await
-    .expect("an Exclusive producer's post-unload publish must RESOLVE, not hang");
-    match outcome {
-        Ok(id) => println!("exclusive-access re-attach after unload: published {id:?}"),
-        Err(err) => println!("exclusive-access re-attach after unload: rejected {err:?}"),
-    }
+    .expect("a stale producer's publish must RESOLVE, not hang");
+    assert!(
+        stale.is_err(),
+        "the broker acknowledged a stale exclusive producer: {stale:?}"
+    );
 
     drop(container);
     Ok(())

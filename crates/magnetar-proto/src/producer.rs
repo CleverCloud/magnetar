@@ -337,6 +337,11 @@ pub struct ProducerState {
     /// `CommandProducer.epoch` so the broker accepts the re-attach (rejects stale
     /// reconnects of older epochs). Starts at `0` for the original create.
     pub epoch: u64,
+    /// Topic epoch of the last `CommandProducerSuccess`, stamped onto the next
+    /// `CommandProducer.topic_epoch`: the broker fences a re-attach whose epoch is older than
+    /// the topic's, because another exclusive producer owned the topic in between (ADR-0168).
+    /// `None` until the first attachment. Mirrors Java `ProducerImpl#topicEpoch`.
+    pub topic_epoch: Option<u64>,
     /// Last rolling-window stats snapshot: `(msgs_at_snapshot, bytes_at_snapshot, taken_at)`.
     /// Updated by [`Self::record_rate_window`] to compute msgs/sec + bytes/sec send rates.
     /// Mirrors Java `ProducerStatsRecorder` rolling-window rate calculation. `None` until
@@ -831,6 +836,7 @@ impl ProducerState {
             // invariant-#6 (no panics) safety chain.
             send_latency_hist: new_latency_histogram(),
             epoch: 0,
+            topic_epoch: None,
             last_rate_snapshot: None,
             current_msgs_per_sec: 0.0,
             current_bytes_per_sec: 0.0,
