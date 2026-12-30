@@ -61,6 +61,9 @@ struct Reaction {
     /// a non-zero epoch, so a missing one reads as `Some(0)` and fails the
     /// expectation); `None` when no re-attach was emitted.
     reattach_epoch: Option<u64>,
+    /// `CommandProducer.topic_epoch` of that re-attach: the epoch the broker gave at the first
+    /// attachment, sent back so that a stale exclusive producer is fenced (ADR-0168).
+    reattach_topic_epoch: Option<u64>,
     /// Send-drain gate shut right after the close (before any re-attach ack)?
     gate_closed_after_close: bool,
     /// `CommandSend` frames emitted between the close and the re-attach ack
@@ -118,7 +121,7 @@ fn feed_producer_success(conn: &mut Connection, request_id: u64, t0: Instant) {
             producer_name: "p-reattach-equiv".to_owned(),
             last_sequence_id: Some(-1),
             schema_version: None,
-            topic_epoch: None,
+            topic_epoch: Some(TOPIC_EPOCH),
             producer_ready: Some(true),
         }),
         ..Default::default()
@@ -139,13 +142,19 @@ fn outgoing(payload: &'static [u8]) -> magnetar_proto::producer::OutgoingMessage
     }
 }
 
-/// Drain the outbound buffer ONCE, bucketing `CommandProducer` `(request_id,
-/// epoch)` pairs and counting `CommandSend` frames for `handle`
-/// (`poll_transmit` empties the buffer, so classify in one pass).
-fn drain_outbound(
-    conn: &mut Connection,
-    handle: ProducerHandle,
-) -> (Vec<(u64, Option<u64>)>, usize) {
+/// Topic epoch the broker answers every open with.
+const TOPIC_EPOCH: u64 = 7;
+
+/// One `CommandProducer` seen on the wire.
+struct Open {
+    request_id: u64,
+    epoch: Option<u64>,
+    topic_epoch: Option<u64>,
+}
+
+/// Drain the outbound buffer ONCE, bucketing the `CommandProducer` frames and counting
+/// `CommandSend` frames for `handle` (`poll_transmit` empties the buffer, so classify in one pass).
+fn drain_outbound(conn: &mut Connection, handle: ProducerHandle) -> (Vec<Open>, usize) {
     let mut out = conn.poll_transmit();
     let (mut opens, mut sends) = (Vec::new(), 0_usize);
     while !out.is_empty() {
@@ -153,7 +162,11 @@ fn drain_outbound(
         if frame.command.r#type == pb::base_command::Type::Producer as i32 {
             if let Some(p) = frame.command.producer {
                 if p.producer_id == handle.0 {
-                    opens.push((p.request_id, p.epoch));
+                    opens.push(Open {
+                        request_id: p.request_id,
+                        epoch: p.epoch,
+                        topic_epoch: p.topic_epoch,
+                    });
                 }
             }
         } else if frame.command.r#type == pb::base_command::Type::Send as i32 {
@@ -228,10 +241,9 @@ fn lock_and_run(conn: &mut Connection, t0: Instant, url: Option<String>) -> Reac
     // A publish staged behind the gate must not reach the wire.
     let _ = conn.send(handle, outgoing(b"staged"), 0, t0).expect("send");
     let (opens, send_frames_before_ack) = drain_outbound(conn, handle);
-    let reattach_epoch = opens
-        .iter()
-        .find(|(rid, _)| *rid == reattach_rid)
-        .map(|(_, epoch)| epoch.unwrap_or(0));
+    let reattach = opens.iter().find(|open| open.request_id == reattach_rid);
+    let reattach_epoch = reattach.map(|open| open.epoch.unwrap_or(0));
+    let reattach_topic_epoch = reattach.and_then(|open| open.topic_epoch);
 
     // Ack the re-attach (only meaningful when one was emitted; harmless
     // otherwise — an unmatched ProducerSuccess is ignored).
@@ -248,6 +260,7 @@ fn lock_and_run(conn: &mut Connection, t0: Instant, url: Option<String>) -> Reac
         },
         saw_close_event,
         reattach_epoch,
+        reattach_topic_epoch,
         gate_closed_after_close,
         send_frames_before_ack,
         send_frames_after_ack,
@@ -271,9 +284,9 @@ fn run_both(url: Option<String>) -> (Reaction, Reaction) {
 }
 
 /// The correct ADR-0106 behaviour on both engines: no close event, a fresh
-/// re-attach at epoch 1, the gate shut until the ack, nothing on the wire
-/// meanwhile, then both publishes flushed (the staged one plus the replayed
-/// still-unacked pre-close publish), producer left open.
+/// re-attach at epoch 1 and at the topic epoch of the first attachment, the gate shut until the
+/// ack, nothing on the wire meanwhile, then both publishes flushed (the staged one plus the
+/// replayed still-unacked pre-close publish), producer left open.
 fn expected_in_place_reaction() -> Reaction {
     Reaction {
         readiness: AttachmentReadiness {
@@ -283,6 +296,7 @@ fn expected_in_place_reaction() -> Reaction {
         },
         saw_close_event: false,
         reattach_epoch: Some(1),
+        reattach_topic_epoch: Some(TOPIC_EPOCH),
         gate_closed_after_close: true,
         send_frames_before_ack: 0,
         send_frames_after_ack: 2,
@@ -358,7 +372,7 @@ fn run_unknown_handle(conn: &mut Connection, t0: Instant) -> Refusal {
     let saw_close_event = drain_close_event(conn, ghost);
     let (opens, _sends) = drain_outbound(conn, ghost);
     Refusal {
-        reattached: opens.iter().any(|(rid, _)| *rid == next_request_id),
+        reattached: opens.iter().any(|open| open.request_id == next_request_id),
         saw_close_event,
         connected_after: conn.is_connected(),
     }
@@ -385,7 +399,7 @@ fn run_open_in_flight(conn: &mut Connection, t0: Instant) -> Refusal {
     let saw_close_event = drain_close_event(conn, handle);
     let (opens, _sends) = drain_outbound(conn, handle);
     Refusal {
-        reattached: opens.iter().any(|(rid, _)| *rid == next_request_id),
+        reattached: opens.iter().any(|open| open.request_id == next_request_id),
         saw_close_event,
         connected_after: conn.is_connected(),
     }

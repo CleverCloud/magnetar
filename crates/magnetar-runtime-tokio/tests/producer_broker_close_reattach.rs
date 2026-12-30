@@ -12,7 +12,7 @@
 //! routed to it resolved `ClientError::Broker { code: -1, message: "send timeout" }`
 //! until the process restarted.
 //!
-//! Three scenarios:
+//! Four scenarios:
 //!
 //! 1. `send_recovers_after_same_broker_close_producer_without_reconnect`: the broker closes the
 //!    producer right after the first `CommandSendReceipt`; the next `send()` must resolve `Ok` on
@@ -23,6 +23,8 @@
 //! 3. `close_during_in_flight_open_still_fails_the_open`: the refusal branch — a close landing
 //!    while the producer's first open is in flight must leave that open's parked waiter in charge
 //!    and emit no second `CommandProducer`.
+//! 4. `stale_exclusive_producer_is_fenced_on_reattach`: another exclusive producer owned the topic
+//!    in between, so the topic epoch sent back on the re-attach gets this one fenced (ADR-0168).
 //!
 //! Each test pairs with a same-named test on the moonpool side
 //! (`crates/magnetar-runtime-moonpool/tests/producer_broker_close_reattach.rs`)
@@ -40,7 +42,7 @@ use magnetar_proto::{
     ConnectionConfig, ConnectionEvent, CreateProducerRequest, FrameError, OperationRetryConfig,
     ProducerHandle, RequestId, decode_one, encode_command, pb,
 };
-use magnetar_runtime_tokio::{Client, ConnectionShared};
+use magnetar_runtime_tokio::{Client, ClientError, ConnectionShared};
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -53,6 +55,8 @@ use common::HANG_GUARD;
 struct BrokerLog {
     /// `epoch` of every `CommandProducer` received, in wire order.
     producer_opens: Mutex<Vec<Option<u64>>>,
+    /// `topic_epoch` of every `CommandProducer` received, in wire order.
+    topic_epochs: Mutex<Vec<Option<u64>>>,
     /// How many TCP connections the broker accepted (a reconnect would be 2).
     accepts: AtomicUsize,
 }
@@ -62,6 +66,9 @@ struct BrokerLog {
 struct BrokerBehaviour {
     /// Answer the FIRST re-attach (`epoch >= 1`) with `ServiceNotReady`.
     reject_first_reattach: bool,
+    /// Another exclusive producer takes the topic, and leaves, before the re-attach: the
+    /// topic epoch moves on.
+    successor_owned_the_topic: bool,
 }
 
 /// Mutable per-connection broker state.
@@ -72,6 +79,8 @@ struct BrokerSession {
     closed_once: bool,
     /// Whether the one-shot re-attach rejection already fired.
     rejected_once: bool,
+    /// Epoch of the topic, which moves on with each new exclusive producer.
+    topic_epoch: u64,
 }
 
 fn emit_connected(out: &mut BytesMut) {
@@ -115,7 +124,7 @@ fn emit_lookup_response(out: &mut BytesMut, request_id: u64) {
     let _ = encode_command(out, &cmd);
 }
 
-fn emit_producer_success(out: &mut BytesMut, request_id: u64) {
+fn emit_producer_success(out: &mut BytesMut, request_id: u64, topic_epoch: u64) {
     let cmd = pb::BaseCommand {
         r#type: pb::base_command::Type::ProducerSuccess as i32,
         producer_success: Some(pb::CommandProducerSuccess {
@@ -123,7 +132,7 @@ fn emit_producer_success(out: &mut BytesMut, request_id: u64) {
             producer_name: "producer-broker-close".to_owned(),
             last_sequence_id: Some(-1),
             schema_version: None,
-            topic_epoch: Some(0),
+            topic_epoch: Some(topic_epoch),
             producer_ready: Some(true),
         }),
         ..Default::default()
@@ -131,13 +140,13 @@ fn emit_producer_success(out: &mut BytesMut, request_id: u64) {
     let _ = encode_command(out, &cmd);
 }
 
-fn emit_service_not_ready(out: &mut BytesMut, request_id: u64) {
+fn emit_error(out: &mut BytesMut, request_id: u64, error: pb::ServerError, message: &str) {
     let cmd = pb::BaseCommand {
         r#type: pb::base_command::Type::Error as i32,
         error: Some(pb::CommandError {
             request_id,
-            error: pb::ServerError::ServiceNotReady as i32,
-            message: "namespace bundle is being unloaded".to_owned(),
+            error: error as i32,
+            message: message.to_owned(),
         }),
         ..Default::default()
     };
@@ -211,15 +220,33 @@ fn answer_frame(
         pb::base_command::Type::Producer => {
             if let Some(p) = &frame.command.producer {
                 log.producer_opens.lock().push(p.epoch);
+                log.topic_epochs.lock().push(p.topic_epoch);
                 let is_reattach = p.epoch.is_some_and(|e| e >= 1);
                 if behaviour.reject_first_reattach && is_reattach && !session.rejected_once {
                     // The bundle is still reloading: exactly what a real broker
                     // answers a `CommandProducer` arriving mid-unload.
                     session.rejected_once = true;
-                    emit_service_not_ready(out, p.request_id);
+                    emit_error(
+                        out,
+                        p.request_id,
+                        pb::ServerError::ServiceNotReady,
+                        "namespace bundle is being unloaded",
+                    );
+                } else if p
+                    .topic_epoch
+                    .is_some_and(|epoch| epoch < session.topic_epoch)
+                {
+                    // `AbstractTopic.handleTopicEpochForExclusiveProducer`: a producer that
+                    // sends no epoch would be taken for a new one, and accepted.
+                    emit_error(
+                        out,
+                        p.request_id,
+                        pb::ServerError::ProducerFenced,
+                        "Topic epoch has already moved",
+                    );
                 } else {
                     session.live_producers.insert(p.producer_id);
-                    emit_producer_success(out, p.request_id);
+                    emit_producer_success(out, p.request_id, session.topic_epoch);
                 }
             }
         }
@@ -236,6 +263,9 @@ fn answer_frame(
                     // the client, on the SAME live connection.
                     session.closed_once = true;
                     session.live_producers.remove(&s.producer_id);
+                    if behaviour.successor_owned_the_topic {
+                        session.topic_epoch += 1;
+                    }
                     emit_close_producer(out, s.producer_id);
                 }
             }
@@ -266,6 +296,7 @@ async fn run_broker_conn(
         live_producers: std::collections::HashSet::new(),
         closed_once: false,
         rejected_once: false,
+        topic_epoch: 3,
     };
     loop {
         loop {
@@ -325,6 +356,7 @@ async fn spawn_broker(behaviour: BrokerBehaviour) -> (String, Arc<BrokerLog>) {
 async fn send_recovers_after_same_broker_close_producer_without_reconnect() {
     let (url, log) = spawn_broker(BrokerBehaviour {
         reject_first_reattach: false,
+        successor_owned_the_topic: false,
     })
     .await;
     let client = tokio::time::timeout(
@@ -395,6 +427,7 @@ async fn send_recovers_after_same_broker_close_producer_without_reconnect() {
 async fn send_recovers_when_first_reattach_is_rejected_service_not_ready() {
     let (url, log) = spawn_broker(BrokerBehaviour {
         reject_first_reattach: true,
+        successor_owned_the_topic: false,
     })
     .await;
     let client = tokio::time::timeout(
@@ -466,6 +499,55 @@ async fn send_recovers_when_first_reattach_is_rejected_service_not_ready() {
     assert!(
         producer.last_disconnected_timestamp().is_none(),
         "a rejected re-attach is not a transport disconnect"
+    );
+    client.close().await;
+}
+
+/// ADR-0168: another exclusive producer owned the topic between the close and the re-attach.
+/// The re-attach sends back the epoch the broker gave this producer, so the broker fences it:
+/// the next send fails for good instead of being written behind the successor's back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_exclusive_producer_is_fenced_on_reattach() {
+    let (url, log) = spawn_broker(BrokerBehaviour {
+        reject_first_reattach: false,
+        successor_owned_the_topic: true,
+    })
+    .await;
+    let client = tokio::time::timeout(
+        HANG_GUARD,
+        Client::connect(&url, ConnectionConfig::default()),
+    )
+    .await
+    .expect("connect did not time out")
+    .expect("connect ok");
+    let producer = tokio::time::timeout(
+        HANG_GUARD,
+        client.open_producer(CreateProducerRequest {
+            topic: "persistent://public/default/stale-exclusive-tokio".to_owned(),
+            access_mode: pb::ProducerAccessMode::ExclusiveWithFencing,
+            send_timeout: Some(Duration::from_secs(10)),
+            ..Default::default()
+        }),
+    )
+    .await
+    .expect("open_producer did not time out")
+    .expect("open_producer ok");
+    tokio::time::timeout(HANG_GUARD, producer.send_bytes(&b"first"[..]))
+        .await
+        .expect("first send did not time out")
+        .expect("first send ok");
+
+    let late = tokio::time::timeout(HANG_GUARD, producer.send_bytes(&b"late"[..]))
+        .await
+        .expect("the late send must resolve");
+    assert!(
+        matches!(&late, Err(ClientError::Terminated(failure)) if failure.is_fenced()),
+        "a producer whose topic had another owner must be fenced, got {late:?}"
+    );
+    assert_eq!(
+        *log.topic_epochs.lock(),
+        vec![None, Some(3)],
+        "the re-attach sends back the epoch of the first attachment"
     );
     client.close().await;
 }
